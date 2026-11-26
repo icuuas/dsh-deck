@@ -1338,4 +1338,172 @@ describe('DshManager 单元测试（沙箱零侵入）', () => {
     expect(manager.getInstanceRuntime(inst2.id).running).toBe(true);
     expect(manager.getInstanceRuntime(inst2.id).pids).toEqual([6103]);
   });
+
+  it('T16: queryProcessDetails 瞬态返回空降级后恢复，无需 force=true 即可自动完成 PID 归属重建', async () => {
+    const fx = createMockPrimaryDsh('dsh-deck-m4-recover-');
+    sandboxes.push(fx.root);
+    const store = new ConfigStore(fx.dataDir);
+    stores.push(store);
+
+    let targetUserDataDir = '';
+    let detailCallCount = 0;
+    const queryDetailsSpy = vi.fn(async () => {
+      detailCallCount += 1;
+      if (detailCallCount === 1) {
+        return [];
+      }
+      return [
+        {
+          pid: 555,
+          parentPid: 10,
+          name: DSH_EXE_NAME,
+          commandLine: `"${fx.dshExePath}" --user-data-dir="${targetUserDataDir}"`,
+        },
+      ];
+    });
+
+    const manager = new DshManager({
+      store,
+      winNative: createWinNative({ platform: 'win32' }),
+      processOps: {
+        isPidAlive: (pid) => pid === 555,
+        listDshPids: async () => [555],
+        queryProcessDetails: queryDetailsSpy,
+      },
+      detectRoots: {
+        homeDir: fx.homeDir,
+        appDataDir: fx.appDataDir,
+        localAppDataDir: fx.localAppDataDir,
+        programFilesDirs: [],
+        disableRegistryQuery: true,
+      },
+      processScanIntervalMs: 0,
+    });
+    managers.push(manager);
+
+    const inst = await manager.createInstance({
+      name: '恢复识别实例',
+      mode: 'clean',
+      storageStrategy: 'copy',
+      shareRuntimes: false,
+      proxyMode: 'direct',
+    });
+    targetUserDataDir = inst.userDataDir;
+
+    // 首次非强制扫描：tasklist 返回 [555]，queryProcessDetails 瞬态返回 [] 走降级分支
+    await manager.refreshInstanceProcesses(false);
+    expect(queryDetailsSpy).toHaveBeenCalledTimes(1);
+    expect(manager.getInstanceRuntime(inst.id).running).toBe(false);
+
+    // 第二次非强制扫描（PID 签名仍为 '555' 未变）：必须自动重试 queryProcessDetails 并完成归属
+    await manager.refreshInstanceProcesses(false);
+    expect(queryDetailsSpy).toHaveBeenCalledTimes(2);
+    expect(manager.getInstanceRuntime(inst.id).running).toBe(true);
+    expect(manager.getInstanceRuntime(inst.id).pids).toEqual([555]);
+
+    // 第三次非强制扫描（已成功归属后）：签名缓存生效，不再重复触发 queryProcessDetails
+    await manager.refreshInstanceProcesses(false);
+    expect(queryDetailsSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('T17: 干净建库防缺聊天框配置校验、克隆禁用热补丁自启与重连策略热同步', async () => {
+    const { fx, store, manager } = setupManager();
+
+    // 在主端补丁中注入一个带 autoApplyOnStart: true 的模拟第三方插件条目
+    const primaryPatchPath = path.join(fx.primaryDshHome, 'profiles', 'desktop', 'cordis.patch.yml');
+    const primaryEntries = yaml.load(fs.readFileSync(primaryPatchPath, 'utf8')) as Array<Record<string, unknown>>;
+    primaryEntries.push({
+      id: 'community-host-patcher',
+      name: 'mock-community-patcher',
+      config: { enabled: true, autoApplyOnStart: true },
+    });
+    fs.writeFileSync(primaryPatchPath, yaml.dump(primaryEntries), 'utf8');
+
+    // 1. 全新干净模式：绝不写入空 config: {} 污染 ui-settings-account/compaction-basic，且完整写入原生 retryPolicy
+    const cleanInst = await manager.createInstance({
+      name: '纯净防缺框实例',
+      mode: 'clean',
+      storageStrategy: 'copy',
+      shareRuntimes: false,
+      proxyMode: 'direct',
+    });
+    const cleanPatch = yaml.load(
+      fs.readFileSync(path.join(cleanInst.dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'),
+    ) as Array<Record<string, unknown>>;
+
+    expect(cleanPatch.find((e) => e.id === 'compaction-basic')).toBeUndefined();
+    const accountEntry = cleanPatch.find((e) => e.id === 'ui-settings-account') as {
+      name?: string;
+      config?: Record<string, unknown>;
+    };
+    expect(accountEntry?.name).toBe('@deepseek-ai/dsh-client-ui-settings-account');
+    expect(accountEntry?.config?.step).toBe('done');
+    expect(accountEntry?.config?.completion).toBe('completed');
+
+    const defaultModelEntry = cleanPatch.find((e) => e.id === 'agent-default-model') as { name?: string };
+    expect(defaultModelEntry?.name).toBe('@deepseek-ai/dsh-agent-default-model');
+
+    const llmEntry = cleanPatch.find((e) => e.id === 'llm-pi-ai') as {
+      name?: string;
+      config: {
+        providers: Record<
+          string,
+          {
+            retryPolicy?: {
+              mode: string;
+              maxRetries: number;
+              retryableCodes: string[];
+              backoff: { initialDelayMs: number; maxDelayMs: number; jitterRatio: number };
+            };
+          }
+        >;
+      };
+    };
+    expect(llmEntry?.name).toBe('@deepseek-ai/dsh-llm-pi-ai');
+    const retryPolicy = llmEntry.config.providers[DSH_GATEWAY_PROVIDER_ID]?.retryPolicy;
+    expect(retryPolicy?.mode).toBe('normal');
+    expect(retryPolicy?.maxRetries).toBe(30);
+    expect(retryPolicy?.retryableCodes).toContain('PI_AI_ERROR');
+    expect(retryPolicy?.backoff).toEqual({
+      initialDelayMs: 300,
+      maxDelayMs: 2500,
+      jitterRatio: 0.15,
+    });
+
+    // 2. 克隆模式：自动关闭克隆插件的 autoApplyOnStart，防止多实例并发改写宿主 lib/client.js 触发聊天框消失
+    const cloneInst = await manager.createInstance({
+      name: '克隆防竞写实例',
+      mode: 'clone',
+      storageStrategy: 'copy',
+      shareRuntimes: false,
+      proxyMode: 'direct',
+    });
+    const clonePatch = yaml.load(
+      fs.readFileSync(path.join(cloneInst.dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'),
+    ) as Array<Record<string, unknown>>;
+    const clonedPatcher = clonePatch.find((e) => e.id === 'community-host-patcher') as {
+      config?: Record<string, unknown>;
+    };
+    expect(clonedPatcher?.config?.autoApplyOnStart).toBe(false);
+
+    // 3. 修改重连参数后调用 syncAllManagedInstancePatches 应热刷新所有受管实例
+    await store.updateConfig((d) => {
+      d.network.dshRetryMaxRetries = 45;
+      d.network.dshRetryInitialDelayMs = 200;
+      d.network.dshRetryMaxDelayMs = 1800;
+      d.network.dshRetryIncludePiAiError = false;
+    });
+    const syncedCount = manager.syncAllManagedInstancePatches();
+    expect(syncedCount).toBe(2);
+
+    const refreshedClean = yaml.load(
+      fs.readFileSync(path.join(cleanInst.dshHome, 'profiles', 'desktop', 'cordis.patch.yml'), 'utf8'),
+    ) as Array<Record<string, unknown>>;
+    const refreshedLlm = refreshedClean.find((e) => e.id === 'llm-pi-ai') as typeof llmEntry;
+    const refreshedPolicy = refreshedLlm.config.providers[DSH_GATEWAY_PROVIDER_ID]?.retryPolicy;
+    expect(refreshedPolicy?.maxRetries).toBe(45);
+    expect(refreshedPolicy?.backoff.initialDelayMs).toBe(200);
+    expect(refreshedPolicy?.backoff.maxDelayMs).toBe(1800);
+    expect(refreshedPolicy?.retryableCodes).not.toContain('PI_AI_ERROR');
+  });
 });

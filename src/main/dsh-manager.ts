@@ -2508,10 +2508,26 @@ export class DshManager extends EventEmitter {
     }));
 
     const baseURL = `http://${gatewayHost}:${gatewayPort}/v1`;
+    const net = cfg.network;
+    const dshMaxRetries = Math.min(100, Math.max(0, Math.floor(net.dshRetryMaxRetries ?? 30)));
+    const dshInitialDelayMs = Math.min(10_000, Math.max(50, Math.floor(net.dshRetryInitialDelayMs ?? 300)));
+    const dshMaxDelayMs = Math.min(
+      60_000,
+      Math.max(dshInitialDelayMs, Math.floor(net.dshRetryMaxDelayMs ?? 2500)),
+    );
+    const retryableCodes = [
+      'EMPTY_RESPONSE',
+      'RATE_LIMIT',
+      'SERVER',
+      'TIMEOUT',
+      'TRANSPORT',
+      ...(net.dshRetryIncludePiAiError !== false ? ['PI_AI_ERROR'] : []),
+    ];
 
     return [
       {
         id: 'agent-default-model',
+        name: '@deepseek-ai/dsh-agent-default-model',
         config: {
           provider: DSH_GATEWAY_PROVIDER_ID,
           model: defaultModel,
@@ -2519,6 +2535,7 @@ export class DshManager extends EventEmitter {
       },
       {
         id: 'llm-pi-ai',
+        name: '@deepseek-ai/dsh-llm-pi-ai',
         config: {
           providers: {
             [DSH_GATEWAY_PROVIDER_ID]: {
@@ -2527,12 +2544,65 @@ export class DshManager extends EventEmitter {
               baseURL,
               timeoutMs: provider?.timeoutMs ?? 900_000,
               streamIdleTimeoutMs: provider?.streamIdleTimeoutMs ?? 180_000,
+              retryPolicy: {
+                mode: 'normal',
+                maxRetries: dshMaxRetries,
+                retryableCodes,
+                backoff: {
+                  initialDelayMs: dshInitialDelayMs,
+                  maxDelayMs: dshMaxDelayMs,
+                  jitterRatio: 0.15,
+                },
+              },
               models,
             },
           },
         },
       },
     ];
+  }
+
+  /**
+   * 同步更新所有受管实例（及已显式接管的主桌面端）cordis.patch.yml 中的网关与重连策略。
+   * 依赖 DSH 内置 dsh-hmr 热重载，修改重连参数后无需重启正在运行的桌面端即可立即生效。
+   */
+  public syncAllManagedInstancePatches(): number {
+    const cfg = this.store.getConfig();
+    let updatedCount = 0;
+
+    for (const inst of cfg.instances) {
+      if (inst.isPrimary && !inst.syncPrimaryProfile) {
+        continue;
+      }
+      if (!inst.dshHome || !isExistingDir(getProfileDir(inst.dshHome))) {
+        continue;
+      }
+      const patchFile = getCordisPatchPath(inst.dshHome);
+      if (!isExistingFile(patchFile)) {
+        continue;
+      }
+      try {
+        const existing = parseCordisPatchArray(patchFile);
+        const merged = this.mergeGatewayEntriesIntoPatch(
+          existing,
+          inst.gatewayHost,
+          inst.gatewayPort,
+          inst.providerId,
+        );
+        atomicWriteTextSync(patchFile, dumpCordisPatchArray(merged));
+        updatedCount += 1;
+      } catch (err) {
+        this.store.appendDiagnosticLog({
+          level: 'warn',
+          source: 'dsh',
+          instanceId: inst.id,
+          instanceName: inst.name,
+          message: `热同步实例重连配置失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      }
+    }
+
+    return updatedCount;
   }
 
   private mergeGatewayEntriesIntoPatch(
@@ -2595,10 +2665,23 @@ export class DshManager extends EventEmitter {
     };
     atomicWriteTextSync(getPackageJsonPath(inst.dshHome), JSON.stringify(cleanPkg, null, 2));
 
+    // 注意：DSH 的 cordis.patch.yml 对 config 是整块替换而非浅合并，
+    // 严禁写入空 config: {} 覆盖官方默认配置（否则会破坏界面初始化或压缩策略）。
     const cleanPatch: CordisPatchEntry[] = [
       ...this.buildGatewayPatchEntries(inst.gatewayHost, inst.gatewayPort, inst.providerId),
-      { id: 'ui-settings-account', config: {} },
-      { id: 'compaction-basic', config: {} },
+      {
+        id: 'ui-settings-account',
+        name: '@deepseek-ai/dsh-client-ui-settings-account',
+        config: {
+          version: 1,
+          step: 'done',
+          purpose: 'both',
+          process: 'detailed',
+          completion: 'completed',
+          usage: 'detailed',
+          developerTools: true,
+        },
+      },
     ];
     atomicWriteTextSync(getCordisPatchPath(inst.dshHome), dumpCordisPatchArray(cleanPatch));
 
@@ -2641,7 +2724,9 @@ export class DshManager extends EventEmitter {
       atomicWriteTextSync(getPackageJsonPath(inst.dshHome), JSON.stringify(fallbackPkg, null, 2));
     }
 
-    // 过滤敏感/旧网关条目后重写 cordis.patch.yml
+    // 过滤敏感/旧网关条目后重写 cordis.patch.yml；
+    // 同时对克隆出的第三方热补丁插件自动关闭 autoApplyOnStart，
+    // 防止多个共享安装目录的 DSH 实例在启动时竞写 lib/client.js 触发 client-hmr 404 导致输入框消失。
     const srcPatch = parseCordisPatchArray(getCordisPatchPath(sourceHome));
     const safePatchEntries = srcPatch
       .filter((entry) => {
@@ -2651,7 +2736,13 @@ export class DshManager extends EventEmitter {
         }
         return !ISOLATED_ENTRY_SET.has(entryId.toLowerCase());
       })
-      .map((entry) => structuredClone(entry));
+      .map((entry) => {
+        const cloned = structuredClone(entry);
+        if (isPlainObject(cloned.config) && cloned.config.autoApplyOnStart === true) {
+          (cloned.config as Record<string, unknown>).autoApplyOnStart = false;
+        }
+        return cloned;
+      });
 
     const mergedPatch = [
       ...this.buildGatewayPatchEntries(inst.gatewayHost, inst.gatewayPort, inst.providerId),
@@ -2871,10 +2962,6 @@ export class DshManager extends EventEmitter {
       return;
     }
 
-    if (pidRes.ok) {
-      this.lastPidSignature = signature;
-    }
-
     if (pidRes.ok && pidList.length === 0) {
       for (const rt of this.runtimes.values()) {
         rt.running = false;
@@ -2882,12 +2969,14 @@ export class DshManager extends EventEmitter {
         rt.mainPid = undefined;
         rt.hostPid = undefined;
       }
+      this.lastPidSignature = signature;
       return;
     }
 
     const records = await this.queryProcessDetails();
     if (records.length === 0) {
-      // 降级保护：详情查询被拦截、超时或返回空时，保留既有纯内核存活归属（若 tasklist 有效则交叉校验 PID 仍为 DSH 进程，防止 PID 复用误判）
+      // 降级保护：详情查询被拦截、超时或返回空时，不缓存签名以便下次非强制轮询可自动恢复，并保留既有纯内核存活归属（若 tasklist 有效则交叉校验 PID 仍为 DSH 进程，防止 PID 复用误判）
+      this.lastPidSignature = null;
       const aliveDshPidSet = pidRes.ok ? new Set(pidList) : null;
       for (const rt of this.runtimes.values()) {
         const keptPids = rt.pids.filter(
@@ -3009,6 +3098,8 @@ export class DshManager extends EventEmitter {
       }
       this.runtimes.set(inst.id, rt);
     }
+
+    this.lastPidSignature = pidRes.ok ? signature : null;
   }
 
   private syncRuntimesWithConfig(): void {

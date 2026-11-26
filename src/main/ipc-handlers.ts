@@ -696,6 +696,78 @@ export function registerIpcHandlers(deps: IpcHandlerDeps): {
               60000,
             );
           }
+          if (n.gatewayRetryOnBusySse !== undefined) {
+            if (typeof n.gatewayRetryOnBusySse !== 'boolean') {
+              throw new IpcValidationError('gatewayRetryOnBusySse 必须是布尔值');
+            }
+            draft.network.gatewayRetryOnBusySse = n.gatewayRetryOnBusySse;
+          }
+          if (n.gatewayRetryOnHttpTransient !== undefined) {
+            if (typeof n.gatewayRetryOnHttpTransient !== 'boolean') {
+              throw new IpcValidationError('gatewayRetryOnHttpTransient 必须是布尔值');
+            }
+            draft.network.gatewayRetryOnHttpTransient = n.gatewayRetryOnHttpTransient;
+          }
+          if (n.gatewayRetryMaxAttempts !== undefined) {
+            draft.network.gatewayRetryMaxAttempts = assertIntInRange(
+              n.gatewayRetryMaxAttempts,
+              '网关重连最大次数',
+              0,
+              100,
+            );
+          }
+          if (n.gatewayRetryInitialDelayMs !== undefined) {
+            draft.network.gatewayRetryInitialDelayMs = assertIntInRange(
+              n.gatewayRetryInitialDelayMs,
+              '网关重连初始间隔(ms)',
+              50,
+              10000,
+            );
+          }
+          if (n.gatewayRetryMaxDelayMs !== undefined) {
+            draft.network.gatewayRetryMaxDelayMs = assertIntInRange(
+              n.gatewayRetryMaxDelayMs,
+              '网关重连最大间隔(ms)',
+              100,
+              30000,
+            );
+          }
+          if (draft.network.gatewayRetryInitialDelayMs > draft.network.gatewayRetryMaxDelayMs) {
+            throw new IpcValidationError('网关重连初始间隔不能大于最大间隔');
+          }
+          if (n.dshRetryMaxRetries !== undefined) {
+            draft.network.dshRetryMaxRetries = assertIntInRange(
+              n.dshRetryMaxRetries,
+              'DSH 原生重试最大次数',
+              0,
+              100,
+            );
+          }
+          if (n.dshRetryInitialDelayMs !== undefined) {
+            draft.network.dshRetryInitialDelayMs = assertIntInRange(
+              n.dshRetryInitialDelayMs,
+              'DSH 原生重试初始间隔(ms)',
+              50,
+              10000,
+            );
+          }
+          if (n.dshRetryMaxDelayMs !== undefined) {
+            draft.network.dshRetryMaxDelayMs = assertIntInRange(
+              n.dshRetryMaxDelayMs,
+              'DSH 原生重试最大间隔(ms)',
+              100,
+              60000,
+            );
+          }
+          if (draft.network.dshRetryInitialDelayMs > draft.network.dshRetryMaxDelayMs) {
+            throw new IpcValidationError('DSH 原生重试初始间隔不能大于最大间隔');
+          }
+          if (n.dshRetryIncludePiAiError !== undefined) {
+            if (typeof n.dshRetryIncludePiAiError !== 'boolean') {
+              throw new IpcValidationError('dshRetryIncludePiAiError 必须是布尔值');
+            }
+            draft.network.dshRetryIncludePiAiError = n.dshRetryIncludePiAiError;
+          }
         }
       });
 

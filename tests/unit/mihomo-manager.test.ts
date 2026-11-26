@@ -1309,5 +1309,60 @@ HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Nyan
       expect(fs.readFileSync(targetExe, 'utf8')).toBe('EXISTING-VALID-CORE');
       expect(fs.readdirSync(binDir)).toEqual(['mihomo.exe']);
     });
+
+    it('ZIP 与 SHA256 合法但新 .exe 无法通过 -v 校验时应抛出 MihomoError(MIHOMO_ERROR)、100% 保留既有内核且零临时文件残留', async () => {
+      const { sandboxDir, store } = createSandboxStore();
+      const binDir = path.join(sandboxDir, 'bin');
+      fs.mkdirSync(binDir, { recursive: true });
+      const targetExe = path.join(binDir, 'mihomo.exe');
+      const existingBytes = Buffer.from('OLD_WORKING_MIHOMO_BINARY_V1', 'utf8');
+      fs.writeFileSync(targetExe, existingBytes);
+
+      const { zipBuf, sha256 } = makeFakeZipBuffer(
+        'mihomo-windows-amd64-v3.exe',
+        'CORRUPT_NON_RUNNABLE_EXE',
+      );
+
+      const fetchFn = async (input: string | URL) => {
+        if (String(input).includes('api.github.com')) {
+          return new Response(
+            JSON.stringify({
+              tag_name: 'v1.19.41',
+              assets: [
+                {
+                  name: 'mihomo-windows-amd64-v3-v1.19.41.zip',
+                  browser_download_url: 'https://github.com/x/y/v3.zip',
+                  digest: `sha256:${sha256}`,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(new Uint8Array(zipBuf), {
+          status: 200,
+          headers: { 'content-length': String(zipBuf.byteLength) },
+        });
+      };
+
+      const verifiedPaths: string[] = [];
+      const mgr = new MihomoManager(store, {
+        fetchFn: fetchFn as unknown as typeof undiciFetch,
+        execFileFn: async (file) => {
+          verifiedPaths.push(file);
+          throw new Error('spawn EBADF / invalid executable');
+        },
+      });
+      activeManagers.push(mgr);
+
+      await expect(mgr.downloadOfficialMihomo()).rejects.toSatisfy(
+        (err: unknown) => err instanceof MihomoError && err.code === 'MIHOMO_ERROR',
+      );
+
+      // 必须在临时 .exe 上完成 -v 校验，不得提前覆写既有 targetExe
+      expect(verifiedPaths.some((p) => p.endsWith('.exe') && path.resolve(p) !== path.resolve(targetExe))).toBe(true);
+      expect(Buffer.compare(fs.readFileSync(targetExe), existingBytes)).toBe(0);
+      expect(fs.readdirSync(binDir)).toEqual(['mihomo.exe']);
+    });
   });
 });

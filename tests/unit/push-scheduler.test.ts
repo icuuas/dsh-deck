@@ -83,6 +83,15 @@ function makeDummyOverview(ts = 1000): FullOverviewPayload {
       periodicEgressProbeSec: 0,
       delayTestUrl: 'http://www.gstatic.com/generate_204',
       delayTestTimeoutMs: 5000,
+      gatewayRetryOnBusySse: true,
+      gatewayRetryOnHttpTransient: false,
+      gatewayRetryMaxAttempts: 15,
+      gatewayRetryInitialDelayMs: 300,
+      gatewayRetryMaxDelayMs: 2000,
+      dshRetryMaxRetries: 30,
+      dshRetryInitialDelayMs: 300,
+      dshRetryMaxDelayMs: 2500,
+      dshRetryIncludePiAiError: true,
     },
     instances: [],
     vpnChannels: [],
@@ -626,6 +635,96 @@ describe('PushScheduler 节流推流与窗口可见性调度', () => {
     });
     await vi.advanceTimersByTimeAsync(700);
     expect(win.sent).toHaveLength(0);
+
+    scheduler.dispose();
+  });
+
+  it('窗口不可见期间多 taskId 交错发送超 50 条进度事件时，不挤出早期任务的 done/error 终态且可合并同任务非终态', () => {
+    const configStore = Object.assign(new EventEmitter(), {
+      getConfig: () => ({ instances: [] }),
+    });
+    const mihomoManager = new EventEmitter();
+    const dshManager = Object.assign(new EventEmitter(), {
+      getInstanceRuntimes: () => ({}),
+    });
+
+    const scheduler = new PushScheduler({
+      configStore,
+      mihomoManager,
+      dshManager,
+      buildOverview: () => makeDummyOverview(100),
+      buildStateTick: () => makeDummyTick(100),
+    });
+
+    const win = new MockWindow();
+    win.visible = false;
+    scheduler.attachWindow(win, { initialPageLoaded: true });
+
+    // 1. 早期任务 A 发送 resolving 与 done，任务 E 发送 error
+    mihomoManager.emit('download-progress', {
+      taskId: 'task-a',
+      stage: 'resolving',
+      percent: 0,
+      receivedBytes: 0,
+      totalBytes: 0,
+    });
+    mihomoManager.emit('download-progress', {
+      taskId: 'task-a',
+      stage: 'done',
+      percent: 100,
+      receivedBytes: 100,
+      totalBytes: 100,
+    });
+    mihomoManager.emit('download-progress', {
+      taskId: 'task-e',
+      stage: 'error',
+      percent: 0,
+      receivedBytes: 0,
+      totalBytes: 0,
+      message: 'err',
+    });
+
+    // 2. 交错发送 task-b 与 task-c 各 20 次 downloading（应按 taskId+stage 合并为各 1 条）
+    for (let i = 1; i <= 20; i += 1) {
+      mihomoManager.emit('download-progress', {
+        taskId: 'task-b',
+        stage: 'downloading',
+        percent: i * 4,
+        receivedBytes: i * 4,
+        totalBytes: 100,
+      });
+      mihomoManager.emit('download-progress', {
+        taskId: 'task-c',
+        stage: 'downloading',
+        percent: i * 4,
+        receivedBytes: i * 4,
+        totalBytes: 100,
+      });
+    }
+
+    // 3. 再发送 55 个独立任务的非终态进度以真正触发 >50 上限淘汰
+    for (let k = 1; k <= 55; k += 1) {
+      mihomoManager.emit('download-progress', {
+        taskId: `extra-${k}`,
+        stage: 'downloading',
+        percent: 50,
+        receivedBytes: 50,
+        totalBytes: 100,
+      });
+    }
+
+    expect(win.sent).toHaveLength(0);
+
+    // 恢复可见后验证补推内容
+    win.visible = true;
+    win.emit('show');
+
+    const pushed = win.sent
+      .filter((s) => s.channel === 'event:downloadProgress')
+      .map((s) => s.payload as DownloadProgress);
+    expect(pushed.length).toBeLessThanOrEqual(50);
+    expect(pushed.some((p) => p.taskId === 'task-a' && p.stage === 'done')).toBe(true);
+    expect(pushed.some((p) => p.taskId === 'task-e' && p.stage === 'error')).toBe(true);
 
     scheduler.dispose();
   });

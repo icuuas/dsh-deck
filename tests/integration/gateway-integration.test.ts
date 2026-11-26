@@ -1582,4 +1582,139 @@ describe('GatewayManager 端到端集成测试（I1–I12）', () => {
     const quotaSum = seriesAfterQuota.reduce((s, b) => s + b.quotaConsumed, 0);
     expect(quotaSum).toBe(15); // 10 + (15 - 10)
   });
+
+  it('I13: HTTP 200 SSE 首包繁忙高频重连自愈、正常文本零误杀、致命错误不重试与瞬时 503 重连', async () => {
+    const sb = createIntegrationSandbox();
+    await sb.store.updateConfig((d) => {
+      d.network.gatewayRetryOnBusySse = true;
+      d.network.gatewayRetryMaxAttempts = 5;
+      d.network.gatewayRetryInitialDelayMs = 50;
+      d.network.gatewayRetryMaxDelayMs = 120;
+    });
+
+    let mode: 'busy_then_ok' | 'normal_busy_text' | 'fatal_200' | 'transient_503_then_ok' = 'busy_then_ok';
+    let hits = 0;
+
+    const upstream = await startUpstreamServer((_req, res) => {
+      hits += 1;
+      if (mode === 'busy_then_ok') {
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        if (hits <= 2) {
+          res.end(
+            'data: {"error":{"message":"The service is busy right now. Please try again in a moment."}}\n\n',
+          );
+          return;
+        }
+        res.write('data: {"choices":[{"delta":{"role":"assistant","content":"重连成功"}}]}\n\n');
+        res.end('data: [DONE]\n\n');
+        return;
+      }
+
+      if (mode === 'normal_busy_text') {
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        res.write(
+          'data: {"choices":[{"delta":{"role":"assistant","content":"The service is busy right now"}}]}\n\n',
+        );
+        res.end('data: [DONE]\n\n');
+        return;
+      }
+
+      if (mode === 'fatal_200') {
+        res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' });
+        res.end('data: {"error":{"code":"daily_quota_exceeded","message":"daily_quota_exceeded"}}\n\n');
+        return;
+      }
+
+      if (hits <= 2) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: { message: 'service temporarily overloaded' } }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, recoveredAtHit: hits }));
+    });
+    sb.servers.push(upstream.server);
+
+    const provider = await sb.gateway.upsertProvider({
+      name: 'I13 抗繁忙上游',
+      baseUrl: upstream.baseUrl,
+      models: [],
+      enabled: true,
+    });
+    const key = await sb.gateway.upsertKey({
+      providerId: provider.id,
+      name: 'I13 Key',
+      key: 'mock-key-i13-retry',
+      rpm: 0,
+      concurrency: 0,
+      priority: 1,
+      disabled: false,
+    });
+    const inst = await createTestInstance(sb.store, {
+      id: 'inst-i13',
+      providerId: provider.id,
+      primaryKeyId: key.id,
+      keyScheduleMode: 'exclusive',
+    });
+    const gw = await sb.gateway.ensureInstanceGateway(inst.id);
+
+    // 1. 前 2 次伪 200 SSE 繁忙事件被网关静默拦截重连，第 3 次成功透传真实内容
+    mode = 'busy_then_ok';
+    hits = 0;
+    const r1 = await fetch(`${gw.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    });
+    expect(r1.status).toBe(200);
+    const t1 = await r1.text();
+    expect(t1).toContain('重连成功');
+    expect(t1).not.toContain('service is busy');
+    expect(hits).toBe(3);
+    expect(sb.gateway.getKeyRuntime(key.id)?.inflight).toBe(0);
+    const logs1 = sb.gateway.queryDiagnosticLogs({ instanceId: inst.id });
+    expect(logs1.some((l) => l.message.includes('高频重连 2 次后恢复'))).toBe(true);
+
+    // 2. 模型正文恰好输出 "The service is busy right now" -> 绝不误判重连（仅命中 1 次）
+    mode = 'normal_busy_text';
+    hits = 0;
+    const r2 = await fetch(`${gw.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    });
+    expect(r2.status).toBe(200);
+    expect(await r2.text()).toContain('The service is busy right now');
+    expect(hits).toBe(1);
+
+    // 3. 伪 200 中携带致命错误 daily_quota_exceeded -> 绝不重试（仅命中 1 次）
+    mode = 'fatal_200';
+    hits = 0;
+    const r3 = await fetch(`${gw.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: true }),
+    });
+    expect(r3.status).toBe(200);
+    expect(await r3.text()).toContain('daily_quota_exceeded');
+    expect(hits).toBe(1);
+
+    // 4. 开启 gatewayRetryOnHttpTransient 后，单 Key 瞬时 503 自动高频原地重连并成功恢复
+    await sb.store.updateConfig((d) => {
+      d.network.gatewayRetryOnHttpTransient = true;
+    });
+    mode = 'transient_503_then_ok';
+    hits = 0;
+    const r4 = await fetch(`${gw.baseUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ stream: false }),
+    });
+    expect(r4.status).toBe(200);
+    const j4 = (await r4.json()) as { ok: boolean; recoveredAtHit: number };
+    expect(j4.ok).toBe(true);
+    expect(j4.recoveredAtHit).toBe(3);
+    expect(hits).toBe(3);
+    expect(sb.gateway.getKeyRuntime(key.id)?.inflight).toBe(0);
+  });
 });

@@ -142,6 +142,15 @@ export function buildDefaultConfig(): AppConfig {
     periodicEgressProbeSec: 0,
     delayTestUrl: DEFAULT_DELAY_TEST_URL,
     delayTestTimeoutMs: 5000,
+    gatewayRetryOnBusySse: true,
+    gatewayRetryOnHttpTransient: false,
+    gatewayRetryMaxAttempts: 15,
+    gatewayRetryInitialDelayMs: 300,
+    gatewayRetryMaxDelayMs: 2000,
+    dshRetryMaxRetries: 30,
+    dshRetryInitialDelayMs: 300,
+    dshRetryMaxDelayMs: 2500,
+    dshRetryIncludePiAiError: true,
   };
 
   return {
@@ -1125,9 +1134,44 @@ export class ConfigStore extends EventEmitter {
     cfg.paths = isPlainObject(cfg.paths)
       ? ({ ...defaults.paths, ...cfg.paths } as PathSettings)
       : defaults.paths;
-    cfg.network = isPlainObject(cfg.network)
+    const mergedNetwork = isPlainObject(cfg.network)
       ? ({ ...defaults.network, ...cfg.network } as NetworkSettings)
       : defaults.network;
+    // 规范化高频重连参数范围，保证初始退避不大于最大退避
+    mergedNetwork.gatewayRetryOnBusySse = Boolean(mergedNetwork.gatewayRetryOnBusySse);
+    mergedNetwork.gatewayRetryOnHttpTransient = Boolean(mergedNetwork.gatewayRetryOnHttpTransient);
+    mergedNetwork.gatewayRetryMaxAttempts = Math.min(
+      100,
+      Math.max(0, Math.floor(Number.isFinite(mergedNetwork.gatewayRetryMaxAttempts) ? mergedNetwork.gatewayRetryMaxAttempts : defaults.network.gatewayRetryMaxAttempts)),
+    );
+    mergedNetwork.gatewayRetryInitialDelayMs = Math.min(
+      10_000,
+      Math.max(50, Math.floor(Number.isFinite(mergedNetwork.gatewayRetryInitialDelayMs) ? mergedNetwork.gatewayRetryInitialDelayMs : defaults.network.gatewayRetryInitialDelayMs)),
+    );
+    mergedNetwork.gatewayRetryMaxDelayMs = Math.min(
+      30_000,
+      Math.max(
+        mergedNetwork.gatewayRetryInitialDelayMs,
+        Math.floor(Number.isFinite(mergedNetwork.gatewayRetryMaxDelayMs) ? mergedNetwork.gatewayRetryMaxDelayMs : defaults.network.gatewayRetryMaxDelayMs),
+      ),
+    );
+    mergedNetwork.dshRetryMaxRetries = Math.min(
+      100,
+      Math.max(0, Math.floor(Number.isFinite(mergedNetwork.dshRetryMaxRetries) ? mergedNetwork.dshRetryMaxRetries : defaults.network.dshRetryMaxRetries)),
+    );
+    mergedNetwork.dshRetryInitialDelayMs = Math.min(
+      10_000,
+      Math.max(50, Math.floor(Number.isFinite(mergedNetwork.dshRetryInitialDelayMs) ? mergedNetwork.dshRetryInitialDelayMs : defaults.network.dshRetryInitialDelayMs)),
+    );
+    mergedNetwork.dshRetryMaxDelayMs = Math.min(
+      60_000,
+      Math.max(
+        mergedNetwork.dshRetryInitialDelayMs,
+        Math.floor(Number.isFinite(mergedNetwork.dshRetryMaxDelayMs) ? mergedNetwork.dshRetryMaxDelayMs : defaults.network.dshRetryMaxDelayMs),
+      ),
+    );
+    mergedNetwork.dshRetryIncludePiAiError = Boolean(mergedNetwork.dshRetryIncludePiAiError);
+    cfg.network = mergedNetwork;
     cfg.vpnChannels = Array.isArray(cfg.vpnChannels) ? cfg.vpnChannels.filter(isPlainObject) : [];
     cfg.subscriptions = Array.isArray(cfg.subscriptions) ? cfg.subscriptions.filter(isPlainObject) : [];
     cfg.clashProxies = Array.isArray(cfg.clashProxies) ? cfg.clashProxies.filter(isPlainObject) : [];

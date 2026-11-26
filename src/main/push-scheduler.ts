@@ -422,21 +422,28 @@ export class PushScheduler {
   }
 
   private enqueuePendingDownload(progress: DownloadProgress): void {
-    const last = this.pendingDownloads[this.pendingDownloads.length - 1];
-    if (
-      last &&
-      last.taskId === progress.taskId &&
-      last.stage === progress.stage &&
-      last.stage !== 'done' &&
-      last.stage !== 'error'
-    ) {
-      // 同任务同非终态阶段原地合并，避免下载高频刷新刷屏
-      this.pendingDownloads[this.pendingDownloads.length - 1] = progress;
-      return;
+    const isTerminal = progress.stage === 'done' || progress.stage === 'error';
+    if (!isTerminal) {
+      for (let i = this.pendingDownloads.length - 1; i >= 0; i -= 1) {
+        const item = this.pendingDownloads[i];
+        if (item.taskId === progress.taskId && item.stage === progress.stage) {
+          // 倒序查找同任务同非终态阶段原地更新，保留多任务交错合并与阶段顺序
+          this.pendingDownloads[i] = progress;
+          return;
+        }
+      }
     }
     this.pendingDownloads.push(progress);
-    if (this.pendingDownloads.length > MAX_PENDING_DOWNLOAD_BUFFER) {
-      this.pendingDownloads.splice(0, this.pendingDownloads.length - MAX_PENDING_DOWNLOAD_BUFFER);
+    while (this.pendingDownloads.length > MAX_PENDING_DOWNLOAD_BUFFER) {
+      // 超出缓冲上限时优先淘汰最早的非终态条目，保护 done/error 终态事件不被挤出
+      const nonTerminalIdx = this.pendingDownloads.findIndex(
+        (item) => item.stage !== 'done' && item.stage !== 'error',
+      );
+      if (nonTerminalIdx >= 0) {
+        this.pendingDownloads.splice(nonTerminalIdx, 1);
+      } else {
+        this.pendingDownloads.shift();
+      }
     }
   }
 

@@ -55,6 +55,35 @@ export function SettingsTab({ overview, onRefresh, notify }: SettingsTabProps) {
     overview.network.subscriptionProxyChannelId,
   );
 
+  // 高频重连策略
+  const [gatewayRetryOnBusySse, setGatewayRetryOnBusySse] = useState(
+    overview.network.gatewayRetryOnBusySse,
+  );
+  const [gatewayRetryOnHttpTransient, setGatewayRetryOnHttpTransient] = useState(
+    overview.network.gatewayRetryOnHttpTransient,
+  );
+  const [gatewayRetryMaxAttempts, setGatewayRetryMaxAttempts] = useState(
+    overview.network.gatewayRetryMaxAttempts,
+  );
+  const [gatewayRetryInitialDelayMs, setGatewayRetryInitialDelayMs] = useState(
+    overview.network.gatewayRetryInitialDelayMs,
+  );
+  const [gatewayRetryMaxDelayMs, setGatewayRetryMaxDelayMs] = useState(
+    overview.network.gatewayRetryMaxDelayMs,
+  );
+  const [dshRetryMaxRetries, setDshRetryMaxRetries] = useState(
+    overview.network.dshRetryMaxRetries,
+  );
+  const [dshRetryInitialDelayMs, setDshRetryInitialDelayMs] = useState(
+    overview.network.dshRetryInitialDelayMs,
+  );
+  const [dshRetryMaxDelayMs, setDshRetryMaxDelayMs] = useState(
+    overview.network.dshRetryMaxDelayMs,
+  );
+  const [dshRetryIncludePiAiError, setDshRetryIncludePiAiError] = useState(
+    overview.network.dshRetryIncludePiAiError,
+  );
+
   // 常规设置
   const [theme, setTheme] = useState<ThemeMode>(overview.general.theme);
   const [closeToTray, setCloseToTray] = useState(overview.general.closeToTray);
@@ -139,9 +168,53 @@ export function SettingsTab({ overview, onRefresh, notify }: SettingsTabProps) {
     }
   };
 
+  const applyRetryPreset = (preset: 'frequent' | 'aggressive' | 'standard'): void => {
+    if (preset === 'frequent') {
+      setGatewayRetryOnBusySse(true);
+      setGatewayRetryOnHttpTransient(false);
+      setGatewayRetryMaxAttempts(15);
+      setGatewayRetryInitialDelayMs(300);
+      setGatewayRetryMaxDelayMs(2000);
+      setDshRetryMaxRetries(30);
+      setDshRetryInitialDelayMs(300);
+      setDshRetryMaxDelayMs(2500);
+      setDshRetryIncludePiAiError(true);
+      return;
+    }
+    if (preset === 'aggressive') {
+      setGatewayRetryOnBusySse(true);
+      setGatewayRetryOnHttpTransient(true);
+      setGatewayRetryMaxAttempts(25);
+      setGatewayRetryInitialDelayMs(200);
+      setGatewayRetryMaxDelayMs(1500);
+      setDshRetryMaxRetries(50);
+      setDshRetryInitialDelayMs(250);
+      setDshRetryMaxDelayMs(2000);
+      setDshRetryIncludePiAiError(true);
+      return;
+    }
+    setGatewayRetryOnBusySse(true);
+    setGatewayRetryOnHttpTransient(false);
+    setGatewayRetryMaxAttempts(6);
+    setGatewayRetryInitialDelayMs(500);
+    setGatewayRetryMaxDelayMs(5000);
+    setDshRetryMaxRetries(10);
+    setDshRetryInitialDelayMs(500);
+    setDshRetryMaxDelayMs(8000);
+    setDshRetryIncludePiAiError(true);
+  };
+
   const handleSaveAll = async (): Promise<void> => {
     if (periodicProbeSec !== 0 && periodicProbeSec < 10) {
       notify('warn', '定期出口探测间隔必须为 0（关闭）或不少于 10 秒');
+      return;
+    }
+    if (Number(gatewayRetryInitialDelayMs) > Number(gatewayRetryMaxDelayMs)) {
+      notify('warn', '网关重连初始间隔不能大于最大间隔');
+      return;
+    }
+    if (Number(dshRetryInitialDelayMs) > Number(dshRetryMaxDelayMs)) {
+      notify('warn', 'DSH 原生重试初始间隔不能大于最大间隔');
       return;
     }
     setBusy(true);
@@ -167,6 +240,15 @@ export function SettingsTab({ overview, onRefresh, notify }: SettingsTabProps) {
           delayTestTimeoutMs: Number(delayTestTimeoutMs),
           githubMirrorPrefix: githubMirrorPrefix.trim(),
           subscriptionProxyChannelId: subProxyChannelId,
+          gatewayRetryOnBusySse,
+          gatewayRetryOnHttpTransient,
+          gatewayRetryMaxAttempts: Number(gatewayRetryMaxAttempts),
+          gatewayRetryInitialDelayMs: Number(gatewayRetryInitialDelayMs),
+          gatewayRetryMaxDelayMs: Number(gatewayRetryMaxDelayMs),
+          dshRetryMaxRetries: Number(dshRetryMaxRetries),
+          dshRetryInitialDelayMs: Number(dshRetryInitialDelayMs),
+          dshRetryMaxDelayMs: Number(dshRetryMaxDelayMs),
+          dshRetryIncludePiAiError,
         },
         general: {
           theme,
@@ -177,7 +259,7 @@ export function SettingsTab({ overview, onRefresh, notify }: SettingsTabProps) {
         },
       });
       await onRefresh();
-      notify('ok', '系统设置已保存');
+      notify('ok', '系统设置已保存，重连策略已同步至受管实例');
     } catch (err) {
       notify('danger', `保存设置失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -438,6 +520,125 @@ export function SettingsTab({ overview, onRefresh, notify }: SettingsTabProps) {
                   onChange={(e) => setAutoProbeOnStart(e.target.checked)}
                 />
                 启动实例时自动探测实测出口 IP
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* 2.5 双层高频重连策略 */}
+      <div className="panel">
+        <div className="panel-header">
+          <div>
+            <h3 className="panel-title">请求高频重连与抗繁忙策略</h3>
+            <p className="text-secondary" style={{ margin: '4px 0 0', fontSize: 12 }}>
+              第一道由本地网关拦截伪 200 SSE 繁忙事件秒级重发，第二道写入 DSH 原生重试策略并热更新，保存后无需重启 DSH 即可生效。
+            </p>
+          </div>
+          <div className="action-row" style={{ gap: 8 }}>
+            <button type="button" className="btn btn-sm" onClick={() => applyRetryPreset('frequent')}>
+              高频多次（推荐）
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => applyRetryPreset('aggressive')}>
+              超强抗繁忙
+            </button>
+            <button type="button" className="btn btn-sm" onClick={() => applyRetryPreset('standard')}>
+              保守标准
+            </button>
+          </div>
+        </div>
+        <div className="form-grid">
+          <div className="form-field">
+            <label className="form-label">本地网关最大重连次数 (0-100)</label>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              className="input mono-num"
+              value={gatewayRetryMaxAttempts}
+              onChange={(e) => setGatewayRetryMaxAttempts(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-field">
+            <label className="form-label">网关初始退避间隔 (ms)</label>
+            <input
+              type="number"
+              min={50}
+              max={10000}
+              className="input mono-num"
+              value={gatewayRetryInitialDelayMs}
+              onChange={(e) => setGatewayRetryInitialDelayMs(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-field">
+            <label className="form-label">网关最大退避间隔 (ms)</label>
+            <input
+              type="number"
+              min={100}
+              max={30000}
+              className="input mono-num"
+              value={gatewayRetryMaxDelayMs}
+              onChange={(e) => setGatewayRetryMaxDelayMs(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-field">
+            <label className="form-label">DSH 原生最大重试次数 (0-100)</label>
+            <input
+              type="number"
+              min={0}
+              max={100}
+              className="input mono-num"
+              value={dshRetryMaxRetries}
+              onChange={(e) => setDshRetryMaxRetries(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-field">
+            <label className="form-label">DSH 原生初始退避间隔 (ms)</label>
+            <input
+              type="number"
+              min={50}
+              max={10000}
+              className="input mono-num"
+              value={dshRetryInitialDelayMs}
+              onChange={(e) => setDshRetryInitialDelayMs(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-field">
+            <label className="form-label">DSH 原生最大退避间隔 (ms)</label>
+            <input
+              type="number"
+              min={100}
+              max={60000}
+              className="input mono-num"
+              value={dshRetryMaxDelayMs}
+              onChange={(e) => setDshRetryMaxDelayMs(Number(e.target.value))}
+            />
+          </div>
+          <div className="form-field full">
+            <div className="action-row" style={{ gap: 18, flexWrap: 'wrap' }}>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={gatewayRetryOnBusySse}
+                  onChange={(e) => setGatewayRetryOnBusySse(e.target.checked)}
+                />
+                网关拦截 HTTP 200 流内繁忙/错误首包并自动重连
+              </label>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={dshRetryIncludePiAiError}
+                  onChange={(e) => setDshRetryIncludePiAiError(e.target.checked)}
+                />
+                将 PI_AI_ERROR 纳入 DSH 原生可重试错误码
+              </label>
+              <label className="checkbox-label">
+                <input
+                  type="checkbox"
+                  checked={gatewayRetryOnHttpTransient}
+                  onChange={(e) => setGatewayRetryOnHttpTransient(e.target.checked)}
+                />
+                单 Key 模式下对瞬时 429/5xx 额外执行网关原地重连
               </label>
             </div>
           </div>

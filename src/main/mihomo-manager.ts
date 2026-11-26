@@ -1164,7 +1164,7 @@ export class MihomoManager extends EventEmitter {
     );
     const tmpExePath = path.join(
       this.binDir,
-      `mihomo.exe.new.${process.pid}.${randomBytes(3).toString('hex')}`,
+      `mihomo.new.${process.pid}.${randomBytes(3).toString('hex')}.exe`,
     );
     const targetExePath = path.join(this.binDir, 'mihomo.exe');
 
@@ -1357,6 +1357,12 @@ export class MihomoManager extends EventEmitter {
       }
       fs.writeFileSync(tmpExePath, exeBuffer, { mode: 0o755 });
 
+      // 原子覆盖旧内核前先校验临时可执行文件可正常响应 -v，防止坏文件破坏已有可用内核
+      const verifiedVersion = await this.verifyExecutableCandidate(tmpExePath);
+      if (!verifiedVersion) {
+        throw new MihomoError('MIHOMO_ERROR', '解压后的 mihomo.exe 无法正常响应 -v 参数');
+      }
+
       // 若旧副核正在占用目标二进制文件，先停止再原子替换
       const status = this.getStatus();
       if (status.running && status.exePath && path.resolve(status.exePath) === path.resolve(targetExePath)) {
@@ -1364,11 +1370,6 @@ export class MihomoManager extends EventEmitter {
       }
 
       renameWithRetrySync(tmpExePath, targetExePath);
-
-      const verifiedVersion = await this.verifyExecutableCandidate(targetExePath);
-      if (!verifiedVersion) {
-        throw new MihomoError('MIHOMO_ERROR', '解压后的 mihomo.exe 无法正常响应 -v 参数');
-      }
 
       await this.configStore.updateConfig((draft) => {
         draft.paths.mihomoExe = targetExePath;

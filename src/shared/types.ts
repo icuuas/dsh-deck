@@ -608,6 +608,24 @@ export interface NetworkSettings {
   periodicEgressProbeSec: number;
   delayTestUrl: string;
   delayTestTimeoutMs: number;
+  /** 本地网关拦截 HTTP 200 SSE 首包繁忙/错误事件并自动高频重连 */
+  gatewayRetryOnBusySse: boolean;
+  /** 本地网关在单 Key 模式下对瞬时 408/429/5xx 额外原地重连 */
+  gatewayRetryOnHttpTransient: boolean;
+  /** 本地网关单次请求最大高频重连次数 */
+  gatewayRetryMaxAttempts: number;
+  /** 本地网关重连初始退避毫秒数 */
+  gatewayRetryInitialDelayMs: number;
+  /** 本地网关重连最大退避毫秒数 */
+  gatewayRetryMaxDelayMs: number;
+  /** 写入 DSH 实例配置的原生最大重试次数 */
+  dshRetryMaxRetries: number;
+  /** 写入 DSH 实例配置的原生初始退避毫秒数 */
+  dshRetryInitialDelayMs: number;
+  /** 写入 DSH 实例配置的原生最大退避毫秒数 */
+  dshRetryMaxDelayMs: number;
+  /** 将 PI_AI_ERROR 加入 DSH 原生可重试错误码（解决流内繁忙报错直接中断） */
+  dshRetryIncludePiAiError: boolean;
 }
 
 export interface AppConfig {

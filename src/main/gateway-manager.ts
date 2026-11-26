@@ -155,6 +155,201 @@ const TRANSPORT_ERR_CODES = new Set<string>([
 
 const noop = (): void => {};
 
+const TRANSIENT_HTTP_RETRY_STATUSES = new Set<number>([408, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+const FATAL_GATEWAY_ERROR_RE =
+  /daily_quota_exceeded|invalid_api_key|authentication_error|insufficient_quota|context_length_exceeded|context_window_exceeded|invalid_request_error|model_not_found/i;
+const BUSY_GATEWAY_ERROR_RE =
+  /service is busy|server is busy|temporarily unavailable|too many requests|rate.?limit|overloaded|try again|capacity|upstream error|bad gateway|gateway timeout|session_limit_reached/i;
+
+export interface FirstPayloadInspection {
+  verdict: 'healthy' | 'retry' | 'pending';
+  reason?: string;
+  sawRoleOnly?: boolean;
+}
+
+/** 计算带随机抖动的高频指数退避延迟 */
+export function computeRetryBackoffMs(
+  attempt: number,
+  initialDelayMs = 300,
+  maxDelayMs = 2000,
+  jitterRatio = 0.15,
+  randomFn: () => number = Math.random,
+): number {
+  const safeInitial = Math.max(50, Math.floor(initialDelayMs));
+  const safeMax = Math.max(safeInitial, Math.floor(maxDelayMs));
+  const safeJitter = Math.min(1, Math.max(0, jitterRatio));
+  const base = Math.min(safeInitial * 2 ** Math.min(Math.max(0, attempt), 16), safeMax);
+  const factor = 1 - safeJitter + 2 * safeJitter * randomFn();
+  return Math.max(50, Math.min(Math.round(base * factor), safeMax));
+}
+
+function isFatalGatewayErrorText(text: string): boolean {
+  return FATAL_GATEWAY_ERROR_RE.test(text);
+}
+
+/**
+ * 探测 HTTP 2xx 响应首包是否属于伪 200 上游繁忙/错误事件。
+ * 严格区分模型正常输出（choices[].delta.content/reasoning_content/tool_calls 或普通业务帧）与上游错误体，
+ * 绝不把正常内容误判为繁忙重试，同时对正常响应实现首帧 0ms 立即放行。
+ */
+export function inspectFirstResponsePayload(rawText: string, isSse: boolean): FirstPayloadInspection {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { verdict: 'pending' };
+  }
+
+  if (!isSse) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (obj.error || obj.type === 'error' || obj.object === 'error') {
+          const errField = obj.error;
+          const msg =
+            typeof errField === 'string'
+              ? errField
+              : errField && typeof errField === 'object' && typeof (errField as Record<string, unknown>).message === 'string'
+                ? String((errField as Record<string, unknown>).message)
+                : typeof obj.message === 'string'
+                  ? obj.message
+                  : trimmed.slice(0, 160);
+          if (isFatalGatewayErrorText(msg) || isFatalGatewayErrorText(trimmed)) {
+            return { verdict: 'healthy' };
+          }
+          return { verdict: 'retry', reason: `HTTP 200 错误响应: ${msg.slice(0, 120)}` };
+        }
+        return { verdict: 'healthy' };
+      }
+    } catch {
+      return rawText.length < 4096 ? { verdict: 'pending' } : { verdict: 'healthy' };
+    }
+    return { verdict: 'healthy' };
+  }
+
+  const normalized = rawText.replace(/\r\n/g, '\n');
+  const frames = normalized.split('\n\n');
+  const completeCount = normalized.endsWith('\n\n') ? frames.length : frames.length - 1;
+  if (completeCount <= 0) {
+    if (trimmed.startsWith('{')) {
+      try {
+        const obj = JSON.parse(trimmed) as Record<string, unknown>;
+        if (obj?.error || obj?.type === 'error' || obj?.object === 'error') {
+          const errField = obj.error;
+          const msg =
+            typeof errField === 'string'
+              ? errField
+              : errField && typeof errField === 'object' && typeof (errField as Record<string, unknown>).message === 'string'
+                ? String((errField as Record<string, unknown>).message)
+                : typeof obj.message === 'string'
+                  ? obj.message
+                  : trimmed.slice(0, 120);
+          return isFatalGatewayErrorText(msg) || isFatalGatewayErrorText(trimmed)
+            ? { verdict: 'healthy' }
+            : { verdict: 'retry', reason: `SSE 裸错误体: ${msg.slice(0, 120)}` };
+        }
+      } catch {
+        // 等待后续字节凑齐帧
+      }
+    }
+    return rawText.length >= 16_384 ? { verdict: 'healthy' } : { verdict: 'pending' };
+  }
+
+  let sawRoleOnly = false;
+  for (let i = 0; i < completeCount; i += 1) {
+    const frame = frames[i].trim();
+    if (!frame) continue;
+    let eventName = '';
+    const dataLines: string[] = [];
+    for (const line of frame.split('\n')) {
+      if (line.startsWith(':')) continue;
+      if (line.startsWith('event:')) {
+        eventName = line.slice(6).trim().toLowerCase();
+      } else if (line.startsWith('data:')) {
+        dataLines.push(line.slice(5).trimStart());
+      }
+    }
+    const dataStr = dataLines.join('\n').trim();
+    if (eventName === 'error') {
+      if (isFatalGatewayErrorText(dataStr)) {
+        return { verdict: 'healthy' };
+      }
+      return { verdict: 'retry', reason: `SSE error 事件: ${(dataStr || 'upstream error').slice(0, 120)}` };
+    }
+    if (!dataStr) continue;
+    if (dataStr === '[DONE]') {
+      return { verdict: 'healthy' };
+    }
+
+    try {
+      const parsed: unknown = JSON.parse(dataStr);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>;
+        if (obj.error || obj.type === 'error' || obj.object === 'error') {
+          const errField = obj.error;
+          const msg =
+            typeof errField === 'string'
+              ? errField
+              : errField && typeof errField === 'object' && typeof (errField as Record<string, unknown>).message === 'string'
+                ? String((errField as Record<string, unknown>).message)
+                : typeof obj.message === 'string'
+                  ? obj.message
+                  : dataStr.slice(0, 120);
+          if (isFatalGatewayErrorText(msg) || isFatalGatewayErrorText(dataStr)) {
+            return { verdict: 'healthy' };
+          }
+          return { verdict: 'retry', reason: `SSE 流内繁忙/错误: ${msg.slice(0, 120)}` };
+        }
+
+        if (Array.isArray(obj.choices) && obj.choices.length > 0) {
+          const c0 = obj.choices[0] as Record<string, unknown> | undefined;
+          const delta = (c0?.delta ?? c0?.message) as Record<string, unknown> | undefined;
+          const hasRealPayload = Boolean(
+            (typeof delta?.content === 'string' && delta.content.length > 0) ||
+              (typeof delta?.reasoning_content === 'string' && delta.reasoning_content.length > 0) ||
+              (typeof delta?.reasoning === 'string' && delta.reasoning.length > 0) ||
+              (Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0) ||
+              (typeof c0?.finish_reason === 'string' && c0.finish_reason !== 'error'),
+          );
+          if (hasRealPayload) {
+            return { verdict: 'healthy' };
+          }
+          sawRoleOnly = true;
+          continue;
+        }
+
+        if (typeof obj.message === 'string' && BUSY_GATEWAY_ERROR_RE.test(obj.message) && !isFatalGatewayErrorText(obj.message)) {
+          return { verdict: 'retry', reason: `SSE 流内繁忙: ${obj.message.slice(0, 120)}` };
+        }
+        return { verdict: 'healthy' };
+      }
+      return { verdict: 'healthy' };
+    } catch {
+      if (BUSY_GATEWAY_ERROR_RE.test(dataStr) && !isFatalGatewayErrorText(dataStr)) {
+        return { verdict: 'retry', reason: `SSE 错误文本帧: ${dataStr.slice(0, 120)}` };
+      }
+      return { verdict: 'healthy' };
+    }
+  }
+
+  return rawText.length >= 16_384 ? { verdict: 'healthy' } : { verdict: 'pending', sawRoleOnly };
+}
+
+function cancellableSleep(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return Promise.resolve(false);
+  return new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve(true);
+    }, Math.max(0, ms));
+    timer.unref?.();
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 function escapeRegExp(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -2690,87 +2885,68 @@ export class GatewayManager {
         hasBody,
       );
 
-      // 首包阶段专用可撤销定时器：收到响应头后立即清除，绝不误杀长 SSE 流
-      const headerAbortController = new AbortController();
-      let headerTimer: NodeJS.Timeout | null = null;
-      if (requestTimeoutMs > 0) {
-        headerTimer = setTimeout(() => {
-          const timeoutErr = new Error(`等待上游响应头超时 (${requestTimeoutMs}ms)`) as Error & { code?: string };
-          timeoutErr.name = 'TimeoutError';
-          timeoutErr.code = 'UND_ERR_HEADERS_TIMEOUT';
-          headerAbortController.abort(timeoutErr);
-        }, requestTimeoutMs);
-        headerTimer.unref?.();
-      }
-
-      const combinedSignal =
-        requestTimeoutMs > 0
-          ? AbortSignal.any([clientAbortController.signal, headerAbortController.signal])
-          : clientAbortController.signal;
+      const netCfg = this.configStore.getConfig().network;
+      const gatewayRetryOnBusySse = netCfg.gatewayRetryOnBusySse !== false;
+      const gatewayRetryOnHttpTransient = Boolean(netCfg.gatewayRetryOnHttpTransient);
+      const maxSameKeyRetries = Math.min(100, Math.max(0, Math.floor(netCfg.gatewayRetryMaxAttempts ?? 15)));
+      const retryInitialDelayMs = Math.max(50, Math.floor(netCfg.gatewayRetryInitialDelayMs ?? 300));
+      const retryMaxDelayMs = Math.max(retryInitialDelayMs, Math.floor(netCfg.gatewayRetryMaxDelayMs ?? 2000));
+      let sameKeyRetriesDone = 0;
 
       try {
-        let upstreamRes: Dispatcher.ResponseData;
-        try {
-          upstreamRes = await undiciRequest(targetUrl, {
-            method: method as Dispatcher.HttpMethod,
-            headers: upstreamHeaders,
-            body: hasBody ? bodyBuffer : undefined,
-            dispatcher: proxyRes.dispatcher,
-            headersTimeout: requestTimeoutMs > 0 ? requestTimeoutMs : 0,
-            bodyTimeout: streamIdleTimeoutMs > 0 ? streamIdleTimeoutMs : 0,
-            signal: combinedSignal,
-          });
-        } finally {
-          if (headerTimer) {
-            clearTimeout(headerTimer);
-            headerTimer = null;
+        let shouldContinueNextKey = false;
+
+        for (let sameKeyRetry = 0; sameKeyRetry <= maxSameKeyRetries; sameKeyRetry += 1) {
+          if (clientAborted || res.destroyed || res.writableEnded) {
+            releaseInflight();
+            return;
           }
-        }
 
-        // 写头前竞态窗口拦截：若客户端在等待首包期间已断开，立即清理流与统计并返回
-        if (clientAborted || res.destroyed || res.writableEnded) {
-          upstreamRes.body.on('error', noop);
-          upstreamRes.body.destroy();
-          releaseInflight();
-          const cancelLatency = Math.max(1, Date.now() - attemptStartAt);
-          this.recordKeyFailureMetrics(selectedKey.id, 499, 'client_aborted', cancelLatency, Date.now());
-          this.configStore.recordUsageEvent({
-            instanceId: inst.id,
-            providerId: provider.id,
-            keyId: selectedKey.id,
-            path: safeReqPath,
-            statusCode: 499,
-            ok: false,
-            latencyMs: cancelLatency,
-            errorCode: 'client_aborted',
-          });
-          this.configStore.appendDiagnosticLog({
-            level: 'info',
-            source: 'gateway',
-            instanceId: inst.id,
-            instanceName: inst.name,
-            channelId: proxyRes.channelId,
-            providerId: provider.id,
-            keyId: selectedKey.id,
-            statusCode: 499,
-            latencyMs: cancelLatency,
-            message: `客户端在收到上游响应头前已断开连接 (${method} ${safeReqPath})`,
-          });
-          return;
-        }
+          // 首包阶段专用可撤销定时器：收到响应头后立即清除，绝不误杀长 SSE 流
+          const headerAbortController = new AbortController();
+          let headerTimer: NodeJS.Timeout | null = null;
+          if (requestTimeoutMs > 0) {
+            headerTimer = setTimeout(() => {
+              const timeoutErr = new Error(`等待上游响应头超时 (${requestTimeoutMs}ms)`) as Error & {
+                code?: string;
+              };
+              timeoutErr.name = 'TimeoutError';
+              timeoutErr.code = 'UND_ERR_HEADERS_TIMEOUT';
+              headerAbortController.abort(timeoutErr);
+            }, requestTimeoutMs);
+            headerTimer.unref?.();
+          }
 
-        // 2xx / 3xx 成功响应：立即写回响应头并带背压控制零缓冲透传流
-        if (upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 400) {
-          const headerLatency = Math.max(1, Date.now() - attemptStartAt);
-          const quotaRes = this.absorbQuota(selectedKey.id, upstreamRes.headers, Date.now());
-          const outHeaders = this.buildClientResponseHeaders(upstreamRes.headers);
+          const combinedSignal =
+            requestTimeoutMs > 0
+              ? AbortSignal.any([clientAbortController.signal, headerAbortController.signal])
+              : clientAbortController.signal;
 
-          if (!this.safeWriteHead(res, upstreamRes.statusCode, outHeaders)) {
+          let upstreamRes: Dispatcher.ResponseData;
+          try {
+            upstreamRes = await undiciRequest(targetUrl, {
+              method: method as Dispatcher.HttpMethod,
+              headers: upstreamHeaders,
+              body: hasBody ? bodyBuffer : undefined,
+              dispatcher: proxyRes.dispatcher,
+              headersTimeout: requestTimeoutMs > 0 ? requestTimeoutMs : 0,
+              bodyTimeout: streamIdleTimeoutMs > 0 ? streamIdleTimeoutMs : 0,
+              signal: combinedSignal,
+            });
+          } finally {
+            if (headerTimer) {
+              clearTimeout(headerTimer);
+              headerTimer = null;
+            }
+          }
+
+          // 写头前竞态窗口拦截：若客户端在等待首包期间已断开，立即清理流与统计并返回
+          if (clientAborted || res.destroyed || res.writableEnded) {
             upstreamRes.body.on('error', noop);
             upstreamRes.body.destroy();
             releaseInflight();
-            const writeFailLatency = Math.max(headerLatency, Date.now() - attemptStartAt);
-            this.recordKeyFailureMetrics(selectedKey.id, 499, 'client_aborted', writeFailLatency, Date.now());
+            const cancelLatency = Math.max(1, Date.now() - attemptStartAt);
+            this.recordKeyFailureMetrics(selectedKey.id, 499, 'client_aborted', cancelLatency, Date.now());
             this.configStore.recordUsageEvent({
               instanceId: inst.id,
               providerId: provider.id,
@@ -2778,222 +2954,484 @@ export class GatewayManager {
               path: safeReqPath,
               statusCode: 499,
               ok: false,
-              latencyMs: writeFailLatency,
-              quotaDelta: quotaRes.quotaDelta,
+              latencyMs: cancelLatency,
               errorCode: 'client_aborted',
+            });
+            this.configStore.appendDiagnosticLog({
+              level: 'info',
+              source: 'gateway',
+              instanceId: inst.id,
+              instanceName: inst.name,
+              channelId: proxyRes.channelId,
+              providerId: provider.id,
+              keyId: selectedKey.id,
+              statusCode: 499,
+              latencyMs: cancelLatency,
+              message: `客户端在收到上游响应头前已断开连接 (${method} ${safeReqPath})`,
             });
             return;
           }
 
-          let streamSettled = false;
-          let streamFailedByTransport = false;
-          let pausedForBackpressure = false;
+          // 2xx / 3xx 成功响应：单生命周期无竞态首包探测 + 背压控制零缓冲透传流
+          if (upstreamRes.statusCode >= 200 && upstreamRes.statusCode < 400) {
+            const headerLatency = Math.max(1, Date.now() - attemptStartAt);
+            const quotaRes = this.absorbQuota(selectedKey.id, upstreamRes.headers, Date.now());
+            const outHeaders = this.buildClientResponseHeaders(upstreamRes.headers);
 
-          await new Promise<void>((resolve) => {
-            const onResDrain = (): void => {
-              if (pausedForBackpressure && !streamSettled && !res.destroyed && !res.writableEnded) {
-                pausedForBackpressure = false;
-                upstreamRes.body.resume();
-              }
-            };
+            const contentEncoding = extractHeaderString(upstreamRes.headers, 'content-encoding');
+            const contentType = (extractHeaderString(upstreamRes.headers, 'content-type') || '').toLowerCase();
+            const isSse = contentType.includes('text/event-stream');
+            const shouldProbeFirstChunk =
+              gatewayRetryOnBusySse &&
+              maxSameKeyRetries > 0 &&
+              method === 'POST' &&
+              !contentEncoding &&
+              (isSse || contentType.includes('application/json') || contentType === '');
 
-            const cleanupStreamListeners = (): void => {
-              res.off('close', onResClose);
-              res.off('drain', onResDrain);
-            };
+            type StreamPumpOutcome =
+              | { kind: 'done' }
+              | { kind: 'retry'; retryReason: string; rawChunks: Buffer[] };
 
-            const finishStream = (transportErr?: unknown): void => {
-              if (streamSettled) return;
-              streamSettled = true;
-              cleanupStreamListeners();
-              releaseInflight();
+            const pumpOutcome = await new Promise<StreamPumpOutcome>((resolve) => {
+              let phase: 'probing' | 'streaming' = shouldProbeFirstChunk ? 'probing' : 'streaming';
+              const probeChunks: Buffer[] = [];
+              let probeBytes = 0;
+              let roleTimer: NodeJS.Timeout | null = null;
+              let streamSettled = false;
+              let streamFailedByTransport = false;
+              let pausedForBackpressure = false;
 
-              const totalLatency = Math.max(headerLatency, Date.now() - attemptStartAt);
-              if (transportErr) {
-                streamFailedByTransport = isTransportOrProxyFailure(transportErr, clientAborted);
-                if (streamFailedByTransport && proxyRes.channelId) {
-                  void this.onChannelNetworkFailureHook?.(proxyRes.channelId, transportErr);
+              const clearRoleTimer = (): void => {
+                if (roleTimer) {
+                  clearTimeout(roleTimer);
+                  roleTimer = null;
                 }
-                const errCode = (transportErr as { code?: unknown })?.code;
-                const isBodyTimeout = !clientAborted && errCode === 'UND_ERR_BODY_TIMEOUT';
-                const errMsg = this.sanitizeLogText(
-                  transportErr instanceof Error ? transportErr.message : String(transportErr),
-                  [selectedKey.key],
-                );
-                const failureStatus = clientAborted ? 499 : isBodyTimeout ? 504 : 502;
-                this.recordKeyFailureMetrics(
-                  selectedKey.id,
-                  failureStatus,
-                  clientAborted ? 'client_aborted' : errMsg,
-                  totalLatency,
-                  Date.now(),
-                );
-                this.configStore.recordUsageEvent({
-                  instanceId: inst.id,
-                  providerId: provider.id,
-                  keyId: selectedKey.id,
-                  path: safeReqPath,
-                  statusCode: upstreamRes.statusCode,
-                  ok: false,
-                  latencyMs: totalLatency,
-                  quotaDelta: quotaRes.quotaDelta,
-                  errorCode: clientAborted
-                    ? 'client_aborted'
-                    : isBodyTimeout
-                      ? 'stream_idle_timeout'
-                      : 'stream_transport_error',
-                });
-                this.configStore.appendDiagnosticLog({
-                  level: clientAborted ? 'info' : 'error',
-                  source: 'gateway',
-                  instanceId: inst.id,
-                  instanceName: inst.name,
-                  channelId: proxyRes.channelId,
-                  providerId: provider.id,
-                  keyId: selectedKey.id,
-                  statusCode: upstreamRes.statusCode,
-                  latencyMs: totalLatency,
-                  message: clientAborted
-                    ? `客户端中途取消流式请求 (${method} ${safeReqPath})`
-                    : isBodyTimeout
-                      ? `SSE 流式响应空闲超时 (${streamIdleTimeoutMs}ms)`
-                      : `流式透传中途异常: ${errMsg}`,
-                });
-                if (!res.writableEnded && !res.destroyed) {
-                  res.destroy();
-                }
-              } else {
-                if (proxyRes.channelId && !clientAborted) {
-                  void this.onChannelSuccessHook?.(proxyRes.channelId);
-                }
-                this.recordKeySuccessMetrics(selectedKey, upstreamRes.statusCode, totalLatency, Date.now());
-                this.configStore.recordUsageEvent({
-                  instanceId: inst.id,
-                  providerId: provider.id,
-                  keyId: selectedKey.id,
-                  path: safeReqPath,
-                  statusCode: upstreamRes.statusCode,
-                  ok: true,
-                  latencyMs: totalLatency,
-                  quotaDelta: quotaRes.quotaDelta,
-                });
-                this.configStore.appendDiagnosticLog({
-                  level: 'info',
-                  source: 'gateway',
-                  instanceId: inst.id,
-                  instanceName: inst.name,
-                  channelId: proxyRes.channelId,
-                  providerId: provider.id,
-                  keyId: selectedKey.id,
-                  statusCode: upstreamRes.statusCode,
-                  latencyMs: totalLatency,
-                  slow: totalLatency >= this.slowThresholdMs,
-                  message: `请求转发成功 (${method} ${safeReqPath})`,
-                });
-              }
-              resolve();
-            };
+              };
 
-            const onResClose = (): void => {
-              if (!res.writableEnded && !streamSettled) {
+              const onResDrain = (): void => {
+                if (pausedForBackpressure && !streamSettled && !res.destroyed && !res.writableEnded) {
+                  pausedForBackpressure = false;
+                  upstreamRes.body.resume();
+                }
+              };
+
+              const cleanupStreamListeners = (): void => {
+                clearRoleTimer();
+                res.off('close', onResClose);
+                res.off('drain', onResDrain);
+              };
+
+              const finishStream = (transportErr?: unknown): void => {
+                if (streamSettled) return;
+                streamSettled = true;
+                cleanupStreamListeners();
+                releaseInflight();
+
+                const totalLatency = Math.max(headerLatency, Date.now() - attemptStartAt);
+                if (transportErr) {
+                  streamFailedByTransport = isTransportOrProxyFailure(transportErr, clientAborted);
+                  if (streamFailedByTransport && proxyRes.channelId) {
+                    void this.onChannelNetworkFailureHook?.(proxyRes.channelId, transportErr);
+                  }
+                  const errCode = (transportErr as { code?: unknown })?.code;
+                  const isBodyTimeout = !clientAborted && errCode === 'UND_ERR_BODY_TIMEOUT';
+                  const errMsg = this.sanitizeLogText(
+                    transportErr instanceof Error ? transportErr.message : String(transportErr),
+                    [selectedKey.key],
+                  );
+                  const failureStatus = clientAborted ? 499 : isBodyTimeout ? 504 : 502;
+                  this.recordKeyFailureMetrics(
+                    selectedKey.id,
+                    failureStatus,
+                    clientAborted ? 'client_aborted' : errMsg,
+                    totalLatency,
+                    Date.now(),
+                  );
+                  this.configStore.recordUsageEvent({
+                    instanceId: inst.id,
+                    providerId: provider.id,
+                    keyId: selectedKey.id,
+                    path: safeReqPath,
+                    statusCode: upstreamRes.statusCode,
+                    ok: false,
+                    latencyMs: totalLatency,
+                    quotaDelta: quotaRes.quotaDelta,
+                    errorCode: clientAborted
+                      ? 'client_aborted'
+                      : isBodyTimeout
+                        ? 'stream_idle_timeout'
+                        : 'stream_transport_error',
+                  });
+                  this.configStore.appendDiagnosticLog({
+                    level: clientAborted ? 'info' : 'error',
+                    source: 'gateway',
+                    instanceId: inst.id,
+                    instanceName: inst.name,
+                    channelId: proxyRes.channelId,
+                    providerId: provider.id,
+                    keyId: selectedKey.id,
+                    statusCode: upstreamRes.statusCode,
+                    latencyMs: totalLatency,
+                    message: clientAborted
+                      ? `客户端中途取消流式请求 (${method} ${safeReqPath})`
+                      : isBodyTimeout
+                        ? `SSE 流式响应空闲超时 (${streamIdleTimeoutMs}ms)`
+                        : `流式透传中途异常: ${errMsg}`,
+                  });
+                  if (!res.writableEnded && !res.destroyed) {
+                    res.destroy();
+                  }
+                } else {
+                  if (proxyRes.channelId && !clientAborted) {
+                    void this.onChannelSuccessHook?.(proxyRes.channelId);
+                  }
+                  this.recordKeySuccessMetrics(selectedKey, upstreamRes.statusCode, totalLatency, Date.now());
+                  this.configStore.recordUsageEvent({
+                    instanceId: inst.id,
+                    providerId: provider.id,
+                    keyId: selectedKey.id,
+                    path: safeReqPath,
+                    statusCode: upstreamRes.statusCode,
+                    ok: true,
+                    latencyMs: totalLatency,
+                    quotaDelta: quotaRes.quotaDelta,
+                  });
+                  this.configStore.appendDiagnosticLog({
+                    level: 'info',
+                    source: 'gateway',
+                    instanceId: inst.id,
+                    instanceName: inst.name,
+                    channelId: proxyRes.channelId,
+                    providerId: provider.id,
+                    keyId: selectedKey.id,
+                    statusCode: upstreamRes.statusCode,
+                    latencyMs: totalLatency,
+                    slow: totalLatency >= this.slowThresholdMs,
+                    message:
+                      sameKeyRetriesDone > 0
+                        ? `请求转发成功（高频重连 ${sameKeyRetriesDone} 次后恢复 · ${method} ${safeReqPath}）`
+                        : `请求转发成功 (${method} ${safeReqPath})`,
+                  });
+                }
+                resolve({ kind: 'done' });
+              };
+
+              const finishForRetry = (retryReason: string): void => {
+                if (streamSettled) return;
+                streamSettled = true;
+                cleanupStreamListeners();
                 upstreamRes.body.on('error', noop);
                 upstreamRes.body.destroy();
-                finishStream(new Error('客户端断开流式响应'));
-              }
-            };
+                resolve({ kind: 'retry', retryReason, rawChunks: probeChunks });
+              };
 
-            res.once('close', onResClose);
-            res.on('drain', onResDrain);
+              const enterStreaming = (): boolean => {
+                clearRoleTimer();
+                phase = 'streaming';
+                if (!this.safeWriteHead(res, upstreamRes.statusCode, outHeaders)) {
+                  upstreamRes.body.on('error', noop);
+                  upstreamRes.body.destroy();
+                  streamSettled = true;
+                  cleanupStreamListeners();
+                  releaseInflight();
+                  const writeFailLatency = Math.max(headerLatency, Date.now() - attemptStartAt);
+                  this.recordKeyFailureMetrics(selectedKey.id, 499, 'client_aborted', writeFailLatency, Date.now());
+                  this.configStore.recordUsageEvent({
+                    instanceId: inst.id,
+                    providerId: provider.id,
+                    keyId: selectedKey.id,
+                    path: safeReqPath,
+                    statusCode: 499,
+                    ok: false,
+                    latencyMs: writeFailLatency,
+                    quotaDelta: quotaRes.quotaDelta,
+                    errorCode: 'client_aborted',
+                  });
+                  resolve({ kind: 'done' });
+                  return false;
+                }
+                if (probeChunks.length > 0 && !res.destroyed && !res.writableEnded) {
+                  for (const buffered of probeChunks) {
+                    const canContinue = res.write(buffered);
+                    if (!canContinue && !pausedForBackpressure) {
+                      pausedForBackpressure = true;
+                      upstreamRes.body.pause();
+                    }
+                  }
+                  probeChunks.length = 0;
+                }
+                return true;
+              };
 
-            upstreamRes.body.on('data', (chunk: Buffer) => {
-              if (streamSettled || res.writableEnded || res.destroyed) return;
-              const canContinue = res.write(chunk);
-              if (!canContinue && !pausedForBackpressure) {
-                pausedForBackpressure = true;
-                upstreamRes.body.pause();
+              const onResClose = (): void => {
+                if (!res.writableEnded && !streamSettled) {
+                  upstreamRes.body.on('error', noop);
+                  upstreamRes.body.destroy();
+                  finishStream(new Error('客户端断开流式响应'));
+                }
+              };
+
+              res.once('close', onResClose);
+              res.on('drain', onResDrain);
+
+              if (phase === 'streaming') {
+                if (!enterStreaming()) {
+                  return;
+                }
               }
+
+              upstreamRes.body.on('data', (chunk: Buffer) => {
+                if (streamSettled) return;
+                const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                if (phase === 'probing') {
+                  probeChunks.push(buf);
+                  probeBytes += buf.length;
+                  const text = Buffer.concat(probeChunks).toString('utf8');
+                  const check = inspectFirstResponsePayload(text, isSse);
+                  if (check.verdict === 'retry') {
+                    finishForRetry(check.reason || 'upstream_busy');
+                    return;
+                  }
+                  if (check.verdict === 'healthy' || probeBytes >= 16_384) {
+                    enterStreaming();
+                    return;
+                  }
+                  if (check.sawRoleOnly && !roleTimer) {
+                    roleTimer = setTimeout(() => {
+                      if (!streamSettled && phase === 'probing') {
+                        enterStreaming();
+                      }
+                    }, 2500);
+                    roleTimer.unref?.();
+                  }
+                  return;
+                }
+
+                if (res.writableEnded || res.destroyed) return;
+                const canContinue = res.write(buf);
+                if (!canContinue && !pausedForBackpressure) {
+                  pausedForBackpressure = true;
+                  upstreamRes.body.pause();
+                }
+              });
+
+              upstreamRes.body.once('end', () => {
+                if (streamSettled) return;
+                if (phase === 'probing') {
+                  const text = Buffer.concat(probeChunks).toString('utf8');
+                  if (!text.trim()) {
+                    finishForRetry('上游返回空响应体');
+                    return;
+                  }
+                  const check = inspectFirstResponsePayload(text, isSse);
+                  if (check.verdict === 'retry') {
+                    finishForRetry(check.reason || 'upstream_busy');
+                    return;
+                  }
+                  if (!enterStreaming()) {
+                    return;
+                  }
+                }
+                if (!res.writableEnded && !res.destroyed) {
+                  res.end();
+                }
+                finishStream();
+              });
+
+              upstreamRes.body.once('error', (err) => {
+                if (streamSettled) return;
+                if (phase === 'probing' && !clientAborted && sameKeyRetry < maxSameKeyRetries) {
+                  const msg = err instanceof Error ? err.message : String(err);
+                  finishForRetry(`首包读取异常: ${msg}`);
+                  return;
+                }
+                finishStream(err);
+              });
             });
-            upstreamRes.body.once('end', () => {
-              if (!res.writableEnded && !res.destroyed) {
-                res.end();
+
+            if (pumpOutcome.kind === 'done') {
+              return;
+            }
+
+            // 首包探测命中伪 200 繁忙/错误事件
+            if (proxyRes.channelId) {
+              void this.onChannelSuccessHook?.(proxyRes.channelId);
+            }
+            if (sameKeyRetry < maxSameKeyRetries && !clientAborted) {
+              sameKeyRetriesDone += 1;
+              const delayMs = computeRetryBackoffMs(sameKeyRetry, retryInitialDelayMs, retryMaxDelayMs);
+              this.configStore.appendDiagnosticLog({
+                level: 'warn',
+                source: 'gateway',
+                instanceId: inst.id,
+                instanceName: inst.name,
+                channelId: proxyRes.channelId,
+                providerId: provider.id,
+                keyId: selectedKey.id,
+                statusCode: upstreamRes.statusCode,
+                latencyMs: Math.max(1, Date.now() - attemptStartAt),
+                message: `拦截伪 200 繁忙/错误首包，${delayMs}ms 后第 ${sameKeyRetriesDone}/${maxSameKeyRetries} 次高频重连 (${method} ${safeReqPath})`,
+                detail: this.sanitizeLogText(pumpOutcome.retryReason, [selectedKey.key]),
+              });
+              const woke = await cancellableSleep(delayMs, clientAbortController.signal);
+              if (!woke || clientAborted) {
+                releaseInflight();
+                return;
               }
-              finishStream();
+              continue;
+            }
+
+            // 达到网关首包重连上限：将原始首包交回 DSH，由 DSH 第二道 retryPolicy 接力
+            releaseInflight();
+            const totalLatency = Math.max(headerLatency, Date.now() - attemptStartAt);
+            const busyReason = this.sanitizeLogText(pumpOutcome.retryReason, [selectedKey.key]);
+            this.recordKeyFailureMetrics(selectedKey.id, 503, busyReason, totalLatency, Date.now());
+            this.configStore.recordUsageEvent({
+              instanceId: inst.id,
+              providerId: provider.id,
+              keyId: selectedKey.id,
+              path: safeReqPath,
+              statusCode: upstreamRes.statusCode,
+              ok: false,
+              latencyMs: totalLatency,
+              quotaDelta: quotaRes.quotaDelta,
+              errorCode: 'upstream_busy_sse',
             });
-            upstreamRes.body.once('error', (err) => {
-              finishStream(err);
+            this.configStore.appendDiagnosticLog({
+              level: 'warn',
+              source: 'gateway',
+              instanceId: inst.id,
+              instanceName: inst.name,
+              channelId: proxyRes.channelId,
+              providerId: provider.id,
+              keyId: selectedKey.id,
+              statusCode: upstreamRes.statusCode,
+              latencyMs: totalLatency,
+              message: `首包繁忙重连 ${sameKeyRetriesDone} 次仍未恢复，交回 DSH 接力重试 (${method} ${safeReqPath})`,
+              detail: busyReason,
             });
+            if (!clientAborted && !res.destroyed && !res.writableEnded) {
+              if (this.safeWriteHead(res, upstreamRes.statusCode, outHeaders)) {
+                res.end(pumpOutcome.rawChunks.length > 0 ? Buffer.concat(pumpOutcome.rawChunks) : Buffer.alloc(0));
+              }
+            }
+            return;
+          }
+
+          // 非 2xx HTTP 响应：绝不误判为代理/VPN 通道网络故障
+          const errBuf = await this.drainAndReadBuffer(upstreamRes.body, MAX_ERROR_BODY_BYTES);
+          const errText = errBuf.toString('utf8');
+
+          // 只要成功收到上游 HTTP 响应，证明代理链路畅通
+          if (proxyRes.channelId) {
+            void this.onChannelSuccessHook?.(proxyRes.channelId);
+          }
+
+          const canRetryTransientHttp =
+            gatewayRetryOnHttpTransient &&
+            !canRetryFailover &&
+            sameKeyRetry < maxSameKeyRetries &&
+            TRANSIENT_HTTP_RETRY_STATUSES.has(upstreamRes.statusCode) &&
+            !isFatalGatewayErrorText(errText) &&
+            !clientAborted;
+
+          if (canRetryTransientHttp) {
+            sameKeyRetriesDone += 1;
+            const delayMs = computeRetryBackoffMs(sameKeyRetry, retryInitialDelayMs, retryMaxDelayMs);
+            this.configStore.appendDiagnosticLog({
+              level: 'warn',
+              source: 'gateway',
+              instanceId: inst.id,
+              instanceName: inst.name,
+              channelId: proxyRes.channelId,
+              providerId: provider.id,
+              keyId: selectedKey.id,
+              statusCode: upstreamRes.statusCode,
+              latencyMs: Math.max(1, Date.now() - attemptStartAt),
+              message: `上游返回瞬时 HTTP ${upstreamRes.statusCode}，${delayMs}ms 后第 ${sameKeyRetriesDone}/${maxSameKeyRetries} 次原地重连 (${method} ${safeReqPath})`,
+            });
+            const woke = await cancellableSleep(delayMs, clientAbortController.signal);
+            if (!woke || clientAborted) {
+              releaseInflight();
+              return;
+            }
+            continue;
+          }
+
+          releaseInflight();
+          const errLatency = Math.max(1, Date.now() - attemptStartAt);
+
+          const { runtime: updatedRt, quotaDelta: errQuotaDelta } = this.applyErrorResponseToKey(
+            selectedKey,
+            upstreamRes.statusCode,
+            upstreamRes.headers,
+            errText,
+            errLatency,
+            Date.now(),
+          );
+
+          this.configStore.recordUsageEvent({
+            instanceId: inst.id,
+            providerId: provider.id,
+            keyId: selectedKey.id,
+            path: safeReqPath,
+            statusCode: upstreamRes.statusCode,
+            ok: false,
+            latencyMs: errLatency,
+            quotaDelta: errQuotaDelta,
+            errorCode: this.sanitizeLogText(updatedRt.lastError || `http_${upstreamRes.statusCode}`, [selectedKey.key]),
           });
+
+          const shouldRetryWithNextKey =
+            canRetryFailover && (upstreamRes.statusCode === 401 || upstreamRes.statusCode === 429);
+
+          if (shouldRetryWithNextKey) {
+            lastBufferedErrorResponse = {
+              statusCode: upstreamRes.statusCode,
+              headers: upstreamRes.headers,
+              bodyBuffer: errBuf,
+              bodyText: errText,
+            };
+            lastAttemptedKeyEntry = selectedKey;
+            shouldContinueNextKey = true;
+            break;
+          }
+
+          // 不可切换的状态码（400/403/404/5xx）或 exclusive 模式：直接原样写回
+          this.configStore.appendDiagnosticLog({
+            level: upstreamRes.statusCode === 401 || upstreamRes.statusCode >= 500 ? 'error' : 'warn',
+            source: 'gateway',
+            instanceId: inst.id,
+            instanceName: inst.name,
+            channelId: proxyRes.channelId,
+            providerId: provider.id,
+            keyId: selectedKey.id,
+            statusCode: upstreamRes.statusCode,
+            latencyMs: errLatency,
+            message:
+              sameKeyRetriesDone > 0
+                ? `上游返回 HTTP ${upstreamRes.statusCode}（已重连 ${sameKeyRetriesDone} 次 · ${method} ${safeReqPath}）`
+                : `上游返回 HTTP ${upstreamRes.statusCode} (${method} ${safeReqPath})`,
+            detail: this.sanitizeLogText(updatedRt.lastError, [selectedKey.key]),
+          });
+
+          if (clientAborted || res.destroyed || res.writableEnded) {
+            return;
+          }
+          const outHeaders = this.buildClientResponseHeaders(upstreamRes.headers);
+          if (sameKeyRetriesDone > 0) {
+            delete outHeaders['retry-after'];
+          }
+          if (this.safeWriteHead(res, upstreamRes.statusCode, outHeaders)) {
+            res.end(errBuf);
+          }
           return;
         }
 
-        // 非 2xx HTTP 响应：绝不误判为代理/VPN 通道网络故障
-        const errBuf = await this.drainAndReadBuffer(upstreamRes.body, MAX_ERROR_BODY_BYTES);
-        releaseInflight();
-        const errLatency = Math.max(1, Date.now() - attemptStartAt);
-        const errText = errBuf.toString('utf8');
-
-        // 只要成功收到上游 HTTP 响应，证明代理链路畅通
-        if (proxyRes.channelId) {
-          void this.onChannelSuccessHook?.(proxyRes.channelId);
-        }
-
-        const { runtime: updatedRt, quotaDelta: errQuotaDelta } = this.applyErrorResponseToKey(
-          selectedKey,
-          upstreamRes.statusCode,
-          upstreamRes.headers,
-          errText,
-          errLatency,
-          Date.now(),
-        );
-
-        this.configStore.recordUsageEvent({
-          instanceId: inst.id,
-          providerId: provider.id,
-          keyId: selectedKey.id,
-          path: safeReqPath,
-          statusCode: upstreamRes.statusCode,
-          ok: false,
-          latencyMs: errLatency,
-          quotaDelta: errQuotaDelta,
-          errorCode: this.sanitizeLogText(updatedRt.lastError || `http_${upstreamRes.statusCode}`, [selectedKey.key]),
-        });
-
-        const shouldRetryWithNextKey =
-          canRetryFailover && (upstreamRes.statusCode === 401 || upstreamRes.statusCode === 429);
-
-        if (shouldRetryWithNextKey) {
-          lastBufferedErrorResponse = {
-            statusCode: upstreamRes.statusCode,
-            headers: upstreamRes.headers,
-            bodyBuffer: errBuf,
-            bodyText: errText,
-          };
-          lastAttemptedKeyEntry = selectedKey;
+        if (shouldContinueNextKey) {
           continue;
         }
-
-        // 不可切换的状态码（400/403/404/5xx）或 exclusive 模式：直接原样写回
-        this.configStore.appendDiagnosticLog({
-          level: upstreamRes.statusCode === 401 || upstreamRes.statusCode >= 500 ? 'error' : 'warn',
-          source: 'gateway',
-          instanceId: inst.id,
-          instanceName: inst.name,
-          channelId: proxyRes.channelId,
-          providerId: provider.id,
-          keyId: selectedKey.id,
-          statusCode: upstreamRes.statusCode,
-          latencyMs: errLatency,
-          message: `上游返回 HTTP ${upstreamRes.statusCode} (${method} ${safeReqPath})`,
-          detail: this.sanitizeLogText(updatedRt.lastError, [selectedKey.key]),
-        });
-
-        if (clientAborted || res.destroyed || res.writableEnded) {
-          return;
-        }
-        const outHeaders = this.buildClientResponseHeaders(upstreamRes.headers);
-        if (this.safeWriteHead(res, upstreamRes.statusCode, outHeaders)) {
-          res.end(errBuf);
-        }
+        releaseInflight();
         return;
       } catch (err) {
         releaseInflight();

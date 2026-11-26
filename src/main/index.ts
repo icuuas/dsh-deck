@@ -833,6 +833,14 @@ function bootstrapElectronMain(): void {
         if (prev.network.periodicEgressProbeSec !== next.network.periodicEgressProbeSec) {
           mihomoRef.startPeriodicEgressProbe();
         }
+        if (
+          prev.network.dshRetryMaxRetries !== next.network.dshRetryMaxRetries ||
+          prev.network.dshRetryInitialDelayMs !== next.network.dshRetryInitialDelayMs ||
+          prev.network.dshRetryMaxDelayMs !== next.network.dshRetryMaxDelayMs ||
+          prev.network.dshRetryIncludePiAiError !== next.network.dshRetryIncludePiAiError
+        ) {
+          dshRef.syncAllManagedInstancePatches();
+        }
         if (prev.general.closeToTray !== next.general.closeToTray) {
           pushScheduler?.scheduleTrayRefresh(true);
         }
