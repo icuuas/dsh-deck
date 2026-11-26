@@ -1,0 +1,47 @@
+{
+  "name": "dsh-deck",
+  "version": "0.1.0",
+  "private": true,
+  "description": "DSH Deck — 轻量开源的 DSH 桌面端多开、多通道链式代理与多上游 API Key 池调度总控软件",
+  "author": "DSH Deck Contributors",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist-electron/main.cjs",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "build:icons": "node build/generate-icons.mjs",
+    "build:main": "esbuild src/main/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist-electron/main.cjs --external:electron --external:koffi --sourcemap",
+    "build:preload": "esbuild src/preload/index.ts --bundle --platform=node --target=node24 --format=cjs --outfile=dist-electron/preload.cjs --external:electron --sourcemap",
+    "build:renderer": "vite build",
+    "build": "npm run build:icons && npm run build:main && npm run build:preload && npm run build:renderer",
+    "start": "npm run build && electron .",
+    "dist:win": "npm run build && electron-builder --win --x64 --publish never",
+    "audit:privacy": "node scripts/audit-privacy.mjs"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1",
+    "js-yaml": "^4.1.1",
+    "koffi": "^3.3.8",
+    "undici": "^8.13.1"
+  },
+  "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "@types/node": "^24.9.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "electron": "^45.5.0",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.8.3",
+    "vite": "^8.3.8",
+    "vitest": "^5.1.2"
+  }
+}

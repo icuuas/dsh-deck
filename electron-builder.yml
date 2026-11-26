@@ -1,0 +1,47 @@
+appId: io.github.dshdeck.app
+productName: DSH Deck
+executableName: DSH Deck
+copyright: 版权所有 © 2026 DSH Deck 开源贡献者
+asar: true
+asarUnpack:
+  - node_modules/koffi/**/*
+  - node_modules/@koromix/**/*
+directories:
+  output: release
+  buildResources: build
+files:
+  - dist-electron/**/*
+  - dist-renderer/**/*
+  - package.json
+  - "!src/**/*"
+  - "!tests/**/*"
+  - "!e2e/**/*"
+  - "!scripts/**/*"
+  - "!node_modules/{adm-zip,js-yaml,undici}{,/**/*}"
+extraResources:
+  - from: build/tray.ico
+    to: tray.ico
+win:
+  icon: build/icon.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  perMachine: false
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: DSH Deck
+  unicode: true
+  language: "2052"
+  installerLanguages:
+    - "zh_CN"
+    - "en_US"
+  artifactName: DSH-Deck-${version}-win-${arch}-setup.${ext}
+portable:
+  artifactName: DSH-Deck-${version}-win-${arch}-portable.${ext}

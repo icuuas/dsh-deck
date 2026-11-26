@@ -1,0 +1,48 @@
+# 依赖目录
+node_modules/
+
+# 构建与打包产物
+dist/
+dist-electron/
+dist-renderer/
+release/
+out/
+
+# 运行时数据与沙箱目录（严禁提交任何用户数据与密钥）
+data/
+.dsh/
+.sandbox/
+e2e/.sandbox/
+.tmp-unit-tests/
+.tmp-int-tests/
+*.db
+*.sqlite*
+
+# 测试与覆盖率产物
+.vitest/
+coverage/
+test-results/
+playwright-report/
+
+# 日志、备份与临时文件
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.bak
+*.bak.*
+*.tmp
+*.temp
+.DS_Store
+Thumbs.db
+
+# 环境变量与本地敏感配置
+.env
+.env.*
+!.env.example
+.npmrc
+
+# 编辑器本地缓存
+.vscode/*
+!.vscode/extensions.json
+.idea/

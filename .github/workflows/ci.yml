@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: 静态检查、单元测试与构建验证
+    runs-on: windows-latest
+
+    steps:
+      - name: 检出仓库代码
+        uses: actions/checkout@v4
+
+      - name: 安装 Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: 安装依赖
+        run: npm ci
+
+      - name: 静态隐私与红线审计
+        run: npm run audit:privacy
+
+      - name: 主工程 TypeScript 类型检查
+        run: npm run typecheck
+
+      - name: E2E 工程 TypeScript 类型检查
+        run: npx tsc -p e2e/tsconfig.json --noEmit
+
+      - name: 运行单元与集成测试
+        run: npm test
+
+      - name: 构建主进程、预加载与渲染进程
+        run: npm run build
