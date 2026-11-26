@@ -82,7 +82,7 @@ interface BufferedUpstreamResponse {
   bodyText: string;
 }
 
-const DEFAULT_PROBE_TIMEOUT_MS = 500;
+const DEFAULT_PROBE_TIMEOUT_MS = 8_000;
 const DEFAULT_PROBE_CHAT_TIMEOUT_MS = 10_000;
 const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 24 * 60 * 60 * 1000;

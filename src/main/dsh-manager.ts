@@ -2605,6 +2605,18 @@ export class DshManager extends EventEmitter {
     return updatedCount;
   }
 
+  private ensureClientHmrGuard(entries: CordisPatchEntry[]): CordisPatchEntry[] {
+    const filtered = entries.filter((entry) => getPatchEntryId(entry) !== 'client-hmr');
+    return [
+      ...filtered,
+      {
+        id: 'client-hmr',
+        name: '@deepseek-ai/dsh-client-hmr',
+        disabled: true,
+      },
+    ];
+  }
+
   private mergeGatewayEntriesIntoPatch(
     existingEntries: CordisPatchEntry[],
     gatewayHost: string,
@@ -2638,7 +2650,7 @@ export class DshManager extends EventEmitter {
     const remaining = existingEntries.filter(
       (entry) => !GATEWAY_PATCH_ID_SET.has(getPatchEntryId(entry)),
     );
-    return [...gatewayEntries, ...remaining];
+    return this.ensureClientHmrGuard([...gatewayEntries, ...remaining]);
   }
 
   private initializeCleanInstanceDir(inst: DshInstance, runtimeSourceHome?: string): void {
@@ -2667,7 +2679,8 @@ export class DshManager extends EventEmitter {
 
     // 注意：DSH 的 cordis.patch.yml 对 config 是整块替换而非浅合并，
     // 严禁写入空 config: {} 覆盖官方默认配置（否则会破坏界面初始化或压缩策略）。
-    const cleanPatch: CordisPatchEntry[] = [
+    // 同时关闭开发态 client-hmr，避免多开共享程序目录时前端脚本 mtime 波动触发热卸载导致输入框消失。
+    const cleanPatch: CordisPatchEntry[] = this.ensureClientHmrGuard([
       ...this.buildGatewayPatchEntries(inst.gatewayHost, inst.gatewayPort, inst.providerId),
       {
         id: 'ui-settings-account',
@@ -2682,7 +2695,7 @@ export class DshManager extends EventEmitter {
           developerTools: true,
         },
       },
-    ];
+    ]);
     atomicWriteTextSync(getCordisPatchPath(inst.dshHome), dumpCordisPatchArray(cleanPatch));
 
     if (inst.shareRuntimes && runtimeSourceHome) {
@@ -2744,10 +2757,10 @@ export class DshManager extends EventEmitter {
         return cloned;
       });
 
-    const mergedPatch = [
+    const mergedPatch = this.ensureClientHmrGuard([
       ...this.buildGatewayPatchEntries(inst.gatewayHost, inst.gatewayPort, inst.providerId),
       ...safePatchEntries,
-    ];
+    ]);
     atomicWriteTextSync(getCordisPatchPath(inst.dshHome), dumpCordisPatchArray(mergedPatch));
 
     // node_modules 按存储策略创建联接或独立副本

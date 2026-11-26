@@ -1486,6 +1486,26 @@ describe('DshManager 单元测试（沙箱零侵入）', () => {
     };
     expect(clonedPatcher?.config?.autoApplyOnStart).toBe(false);
 
+    // 校验 clean 与 clone 模式均自动禁用开发态 client-hmr，彻底杜绝共享目录热重载触发掉输入框
+    const cleanHmr = cleanPatch.find((e) => e.id === 'client-hmr') as {
+      name?: string;
+      disabled?: boolean;
+    };
+    const cloneHmr = clonePatch.find((e) => e.id === 'client-hmr') as {
+      name?: string;
+      disabled?: boolean;
+    };
+    expect(cleanHmr).toEqual({
+      id: 'client-hmr',
+      name: '@deepseek-ai/dsh-client-hmr',
+      disabled: true,
+    });
+    expect(cloneHmr).toEqual({
+      id: 'client-hmr',
+      name: '@deepseek-ai/dsh-client-hmr',
+      disabled: true,
+    });
+
     // 3. 修改重连参数后调用 syncAllManagedInstancePatches 应热刷新所有受管实例
     await store.updateConfig((d) => {
       d.network.dshRetryMaxRetries = 45;
