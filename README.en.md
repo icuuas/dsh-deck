@@ -71,7 +71,7 @@ flowchart TB
     Tray --> React
     MihomoMgr -->|Config Sync & Hot-Switch| Sidecar
     GwMgr --> GW1 & GW2
-    DshMgr -->|Zero-Subprocess process.kill(pid, 0)| DSH1 & DSH2
+    DshMgr -->|"Zero-Subprocess process.kill(pid, 0)"| DSH1 & DSH2
     DSH1 -->|Requests Local Gateway| GW1
     DSH2 -->|Requests Local Gateway| GW2
     GW1 -->|Direct| Upstream

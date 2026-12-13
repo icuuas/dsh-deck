@@ -71,7 +71,7 @@ flowchart TB
     Tray --> React
     MihomoMgr -->|配置同步与热切| Sidecar
     GwMgr --> GW1 & GW2
-    DshMgr -->|纯内核 process.kill(pid, 0) 探活| DSH1 & DSH2
+    DshMgr -->|"纯内核 process.kill(pid, 0) 探活"| DSH1 & DSH2
     DSH1 -->|请求本地网关| GW1
     DSH2 -->|请求本地网关| GW2
     GW1 -->|直连| Upstream
