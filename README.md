@@ -5,7 +5,7 @@
 简体中文 | [English](README.en.md)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/dsh-deck/dsh-deck)
+[![Platform: Windows x64](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6.svg)](https://github.com/icuuas/dsh-deck)
 [![Node.js: >=22.12.0](https://img.shields.io/badge/Node.js-%3E%3D22.12.0%20(Recommended%2024)-339933.svg)](https://nodejs.org/)
 [![Electron: 45](https://img.shields.io/badge/Electron-45-47848F.svg)](https://www.electronjs.org/)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6.svg)](https://www.typescriptlang.org/)
@@ -113,7 +113,7 @@ flowchart TB
 ### 1. 克隆仓库并安装依赖
 
 ```bash
-git clone https://github.com/dsh-deck/dsh-deck.git
+git clone https://github.com/icuuas/dsh-deck.git
 cd dsh-deck
 npm install
 ```

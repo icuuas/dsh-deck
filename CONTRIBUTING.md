@@ -17,7 +17,7 @@
 ### 1. 克隆并安装依赖
 
 ```bash
-git clone https://github.com/dsh-deck/dsh-deck.git
+git clone https://github.com/icuuas/dsh-deck.git
 cd dsh-deck
 npm install
 ```
